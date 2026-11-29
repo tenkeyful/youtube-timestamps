@@ -1,18 +1,20 @@
-import { httpsUrl } from "./youtubei.js";
+/**
+ * @fileoverview YouTube Data API v3 backend: reads comments with the user's own API key. Same contract as
+ * youtubei.js: each batch of comments goes to onBatch, and it resolves to { scanned, stopped, error, ... }. The only
+ * cap is the user's quota. Quota costs are from memory, not verified.
+ * Runs in: the background script. Used by: background.js (fetchComments); youtubei.js is the keyless alternative.
+ * Sections: errors, quota and requests; video details; scanning (in order, or the experimental timestamp search);
+ * turning the API's comments into the shared shape.
+ * Keep in sync: makeLimiter and sleep are written out again in youtubei.js; only httpsUrl is imported from it.
+ */
 
-// YouTube Data API v3 backend. Same contract as youtubei.fetchComments: every parsed comment goes
-// to onBatch, and the result is { scanned, stopped, error }. The difference is that nothing here
-// depends on page scraping, and the only cap is the user's own quota.
-//
-// Request shapes (commentThreads.list: part, videoId, maxResults=100, pageToken, fields, key) match
-// what CommenTime ships. Quota costs (1 unit per call, 10,000 units a day by default) and the
-// "part=replies returns only a few replies per thread" limit are from the public docs as I
-// remember them, not verified here.
+import { httpsUrl } from "./youtubei.js";
 
 const API = "https://www.googleapis.com/youtube/v3";
 const PAGE_SIZE = 100;
 const REPLY_CONCURRENCY = 3;
 
+// The `fields` parameter of each request, so responses carry only what is used.
 const COMMENT_FIELDS =
 	"id,snippet(authorDisplayName,authorProfileImageUrl,authorChannelId,textDisplay,textOriginal,likeCount,publishedAt)";
 const THREAD_FIELDS =
@@ -27,6 +29,10 @@ const THREAD_FIELDS_NO_REPLIES =
 	")))";
 const REPLY_FIELDS = "nextPageToken,items(" + COMMENT_FIELDS + ")";
 
+// ---- Errors, quota and requests ----
+// Error codes, the quota meter, and request(), which retries failures and counts every attempt.
+
+/** An API failure with a short `code` (see classifyError). */
 export class DataApiError extends Error {
 	constructor(code, message) {
 		super(message || code);
@@ -34,8 +40,10 @@ export class DataApiError extends Error {
 	}
 }
 
-// Turns an error response into one of a few codes the rest of the extension understands:
-// quotaExceeded, keyInvalid, commentsDisabled, videoNotFound, forbidden, apiError
+/**
+ * Turns an error response into one of a few codes the rest of the extension understands: quotaExceeded, keyInvalid,
+ * commentsDisabled, videoNotFound, forbidden, apiError.
+ */
 export function classifyError(status, bodyText) {
 	const text = String(bodyText || "");
 	if (/quotaExceeded|dailyLimitExceeded|rateLimitExceeded/i.test(text))
@@ -53,12 +61,13 @@ export function classifyError(status, bodyText) {
 	return "apiError";
 }
 
-// Exported so tests can shrink the waits. A hung request must not stall a scan that runs for
-// minutes, and a passing 5xx or dropped connection must not end it.
+/**
+ * Retry and timeout settings for request(): a hung request must not stall a scan that runs for minutes, and a passing
+ * 5xx or dropped connection must not end it. Exported so tests can shrink the waits.
+ */
 export const net = { attempts: 3, baseMs: 600, timeoutMs: 20000 };
 
-// Every request attempt costs 1 quota unit (commentThreads, comments and videos alike, as far as I
-// know), so one meter per scan counts them all and stops the scan when the user's budget is used up.
+/** Thrown when a scan has used up its quota budget. */
 export class BudgetError extends Error {
 	constructor() {
 		super("quota budget reached");
@@ -66,10 +75,20 @@ export class BudgetError extends Error {
 	}
 }
 
+/**
+ * The unit counter of one scan. Every request attempt counts as 1 quota unit (commentThreads, comments and videos
+ * alike; from memory, not verified), and the scan stops when the user's budget is used up. Without a valid budget
+ * there is no limit.
+ */
 function newMeter(max) {
 	return { used: 0, max: Number.isFinite(max) && max > 0 ? max : Infinity };
 }
 
+/**
+ * One Data API call. 5xx errors and dropped connections are retried with a growing pause; errors a retry cannot fix
+ * (quota, key, comments off) fail at once as DataApiError. Every attempt is counted on the meter, and BudgetError is
+ * thrown when it is full.
+ */
 async function request(path, params, key, signal, meter) {
 	const url = new URL(API + path);
 	for (const [name, value] of Object.entries(params)) {
@@ -114,7 +133,13 @@ async function request(path, params, key, signal, meter) {
 	throw lastError;
 }
 
-// "PT3M45S" -> 225. Live streams ("P0D") and anything unreadable give 0.
+// ---- Video details ----
+// One videos.list call for the owner, comment total and length, and the timestamp strings worked out from the length.
+
+/**
+ * Turns an ISO 8601 duration such as "PT3M45S" into seconds (225). Live streams ("P0D") and anything unreadable give
+ * 0.
+ */
 export function parseIsoDuration(iso) {
 	const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(
 		iso || "",
@@ -124,9 +149,10 @@ export function parseIsoDuration(iso) {
 	return d * 86400 + h * 3600 + min * 60 + sec;
 }
 
-// Every timestamp string a comment could use for a video of this length, in the order they are
-// searched: the plain form for every second first ("0:07", "1:05", "1:05:07"), then the
-// zero-padded minutes people also write for the first ten minutes ("00:07", "01:05").
+/**
+ * Every timestamp string a video of this length could contain, for the timestamp search: plain form first ("0:07"),
+ * then zero-padded ("00:07").
+ */
 export function timestampStrings(duration) {
 	const pad = (n) => String(n).padStart(2, "0");
 	const plain = (t) =>
@@ -139,8 +165,11 @@ export function timestampStrings(duration) {
 	return out;
 }
 
-// One call that gives three things: who owns the video (for the channel-owner badge), how many
-// comments it has in total (for the coverage line), and how long it is (for the timestamp search).
+/**
+ * One call that gives three things: who owns the video (for the channel-owner badge), how many comments it has in
+ * total (for the coverage line) and how long it is (for the timestamp search). A key, quota or budget problem is
+ * rethrown; any other failure only costs those three details.
+ */
 async function lookupVideo(videoId, key, signal, meter) {
 	try {
 		const video = await request(
@@ -163,8 +192,6 @@ async function lookupVideo(videoId, key, signal, meter) {
 			duration: parseIsoDuration(item?.contentDetails?.duration),
 		};
 	} catch (e) {
-		// a key, quota or budget problem will show on the first comments request just as well;
-		// anything else only costs the badge, the total and the duration
 		if (e instanceof BudgetError) throw e;
 		if (
 			e instanceof DataApiError &&
@@ -180,21 +207,23 @@ function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// ---- Scanning ----
+// fetchComments pages through the threads in order or (experimental) searches for each timestamp; fetchAllReplies
+// loads long reply threads.
+
 const SEARCH_CONCURRENCY = 3;
 const SEARCH_PAGES_PER_TERM = 10; // a very popular timestamp's results ended after 2 pages in a real test
 
-// Resolves to { scanned, stopped, error, sort, units, total, mode, termsSearched, termsTotal }
-//   stopped: "end" | "limit" | "budget" (the unit budget ran out) | "aborted" | "error"
-//   units:   quota units spent by this scan
-//   total:   the video's comment count (threads + replies) when the API said, else null
-//   mode:    "scan" (page through the comments) or "search" (one search per possible timestamp)
-// options.searchMode is the experimental mode: instead of reading the comments in order, search for
-// each possible timestamp string ("0:07", "0:08", ...) and read what comes back. It needs the video's
-// length; without it the scan falls back to the normal mode.
+/**
+ * Reads comments in the chosen order, or with options.searchMode (experimental) searches for each possible timestamp
+ * string instead; that needs the video's length and otherwise falls back to a normal scan. Resolves to { scanned,
+ * stopped, error, sort, units, total, mode, termsSearched, termsTotal }, where stopped is "end", "limit", "budget",
+ * "aborted" or "error", units is the quota spent and total the video's comment count or null.
+ */
 export async function fetchComments(videoId, options = {}) {
 	const {
 		key,
-		limit = 500,
+		limit = 500, // the same default as DEFAULT_SCAN_LIMIT in youtubei.js
 		excludeReplies = false,
 		sort = "top",
 		signal,
@@ -427,6 +456,7 @@ export async function fetchComments(videoId, options = {}) {
 	};
 }
 
+/** Loads every reply of one thread with comments.list, 100 per request, because part=replies only carries a few. */
 async function fetchAllReplies(
 	parentId,
 	key,
@@ -460,9 +490,13 @@ async function fetchAllReplies(
 	return replies;
 }
 
-// Same fields the Innertube parser produces. From the Data API: text with bold / italic /
-// strikethrough ranges (parsed from the HTML), likes, replies, time, and the channel-owner badge.
-// Not available from it: verified / artist / member badges, and custom emoji images.
+// ---- Turning API comments into the shared shape ----
+// Reading the API's HTML text, counts and dates into the comment object that youtubei.js also produces.
+
+/**
+ * Builds a comment in the shared shape. The Data API has no verified, artist or member badges and no custom emoji
+ * images; the channel-owner badge is worked out by comparing the author with the video's channel.
+ */
 function toComment(id, snippet, replyCount, ownerChannelId = "") {
 	const html =
 		typeof snippet.textDisplay === "string" ? snippet.textDisplay : null;
@@ -496,6 +530,10 @@ const NAMED_ENTITIES = {
 	nbsp: "\u00a0",
 };
 
+/**
+ * Decodes the named entities the API uses (including &nbsp;) and numeric ones; anything unknown is left as it is.
+ * background.js has a similar function for RSS titles.
+ */
 function decodeEntities(text) {
 	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, body) => {
 		if (body[0] === "#") {
@@ -513,16 +551,11 @@ function decodeEntities(text) {
 	});
 }
 
-// What the Data API sends for textFormat=html, seen for real on a test video:
-//   bold <b>, italic <i>, strikethrough <del> (nested as <b><i><del>..</del></i></b>), line breaks
-//   <br>, timestamps wrapped in <a href="...watch?v=ID&amp;t=15">0:15</a> (YouTube's own recognition),
-//   and entities (&amp; &lt; &gt; &quot; &#39;).
-// A custom emoji arrives as an EMPTY link whose href is "<channelId>/<emojiId>"
-// (<a href="UCkszU2WH9gy1mb0dV-11UJg/KsIfY6..."></a>): no name and no image URL, so it cannot be shown
-// and contributes no text.
-// The tags s, strike, em and strong are accepted too although they were not seen. Any other tag is
-// dropped and its text kept. Returns { text, styles, emojis } with the same shapes the Innertube
-// parser produces (offsets are UTF-16 code units into `text`).
+/**
+ * Parses textFormat=html into { text, styles, emojis }, with UTF-16 offsets into the text. Seen for real: <b>, <i>,
+ * <del>, <br>, timestamp links and entities. A custom emoji is an empty link (nothing to show). Other tags are
+ * dropped and their text kept.
+ */
 export function parseCommentHtml(html) {
 	let text = "";
 	const segments = []; // { start, end, bold, italic, strikethrough } for every stretch of text
@@ -605,6 +638,7 @@ export function parseCommentHtml(html) {
 	return { text, styles, emojis };
 }
 
+/** A count the way YouTube shows it (1.2K, 3.4M); empty for zero or anything unreadable. */
 export function compactCount(value) {
 	const n = Number(value);
 	if (!Number.isFinite(n) || n <= 0) return "";
@@ -614,7 +648,7 @@ export function compactCount(value) {
 	}).format(n);
 }
 
-// "10 months ago", like the text YouTube itself shows
+/** A time like "10 months ago", worded like the text YouTube itself shows. */
 export function relativeTime(iso, now = Date.now()) {
 	const then = Date.parse(iso);
 	if (!Number.isFinite(then)) return "";
@@ -634,6 +668,10 @@ export function relativeTime(iso, now = Date.now()) {
 	return "just now";
 }
 
+/**
+ * Runs at most `max` async tasks at once; each call resolves with its own task's result. The same function is in
+ * youtubei.js.
+ */
 function makeLimiter(max) {
 	let active = 0;
 	const queue = [];

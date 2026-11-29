@@ -1,18 +1,20 @@
-// Persistent cache of finished scans (browser.storage.local), so reopening a video, or restarting
-// Firefox, costs no new requests and no quota. CommenTime and Scrubber both do this.
-//
-// A record holds only the comments that contain a timestamp, each stored once. The timestamps are
-// found again when a record is read, so a later change to the timestamp rules also applies to
-// records saved earlier. Records expire after the user's chosen time, and the whole cache is kept
-// under a size and a count limit by dropping the oldest first.
+/**
+ * @fileoverview Persistent cache of finished scans in storage.local, so reopening a video costs no new requests or
+ * quota. It stores only comments that contain a timestamp (the timestamps are worked out again on read). Records
+ * expire after the chosen time, and the cache stays under a size and count limit by dropping the oldest first.
+ * Runs in: the background script. Used by: background.js to save and reuse scans.
+ */
 
+// Keep in sync: options/options.js writes out the same two key names (it cannot import this file) to show and clear
+// saved scans; change them in both.
 const PREFIX = "scanCache:";
 const INDEX_KEY = "scanCacheIndex"; // { [videoId]: { at, bytes } }
 const FORMAT = 1; // bump when the record layout changes: older records are then ignored
 
-// Exported so tests can use small limits
+// Exported so tests can use small limits.
 export const limits = { maxBytes: 8 * 1024 * 1024, maxVideos: 150 };
 
+// Keep in sync: options/options.js lists the same choices for the "Saved scans" dropdown.
 const HOUR = 60 * 60 * 1000;
 export const TTL_CHOICES = {
 	off: 0,
@@ -22,15 +24,17 @@ export const TTL_CHOICES = {
 	"1w": 7 * 24 * HOUR,
 };
 
-// The setting is stored as a key that is absent for the default (one day)
+/** How long a saved scan may be reused, in ms. The setting is absent for the default (one day), and "off" gives 0. */
 export function ttlMs(setting) {
 	if (setting === undefined || setting === null || setting === "")
 		return TTL_CHOICES["1d"];
 	return TTL_CHOICES[setting] ?? TTL_CHOICES["1d"];
 }
 
-// A short fingerprint, so a record can be matched to the settings it was made with without storing
-// anything sensitive (the API key is part of those settings)
+/**
+ * A short hash (FNV-1a, in base 36) of a settings string, so a saved record can be matched to the settings it was
+ * made with without storing anything sensitive: the API key is part of those settings.
+ */
 export function fingerprint(text) {
 	let h = 0x811c9dc5;
 	for (let i = 0; i < text.length; i++) {
@@ -40,6 +44,7 @@ export function fingerprint(text) {
 	return h.toString(36);
 }
 
+/** The index of saved records, { videoId: { at, bytes } }; empty when it is missing or unreadable. */
 async function readIndex() {
 	try {
 		const { [INDEX_KEY]: index } = await browser.storage.local.get(INDEX_KEY);
@@ -51,7 +56,10 @@ async function readIndex() {
 	}
 }
 
-// Returns the saved record when it exists, was made with the same settings and has not expired
+/**
+ * The saved record when it exists, was made with the same settings and has not expired (an expired one is deleted).
+ * Any problem gives null, so the caller simply scans again.
+ */
 export async function loadCached(videoId, signature, ttl, now = Date.now()) {
 	if (!(ttl > 0)) return null;
 	try {
@@ -70,8 +78,10 @@ export async function loadCached(videoId, signature, ttl, now = Date.now()) {
 	}
 }
 
-// Returns true when the record was stored. A record that is too big for the cache, or a storage
-// failure, just means the next visit scans again.
+/**
+ * Saves a scan and returns true if it was stored. A record that is too big, or a storage failure, just means the next
+ * visit scans again. Room is made first by dropping expired records, then the oldest until the cache fits.
+ */
 export async function saveCached(
 	{ videoId, signature, comments, meta },
 	ttl,
@@ -122,6 +132,7 @@ export async function saveCached(
 	}
 }
 
+/** Deletes saved records and their index entries. Failures are ignored. */
 async function removeVideos(ids) {
 	try {
 		await browser.storage.local.remove(ids.map((id) => PREFIX + id));
@@ -133,6 +144,10 @@ async function removeVideos(ids) {
 	}
 }
 
+/**
+ * Deletes every saved scan and the index, and returns how many scans were deleted. Not used by the add-on yet: the
+ * options page has its own copy.
+ */
 export async function clearCache() {
 	const all = await browser.storage.local.get(null);
 	const keys = Object.keys(all).filter(
@@ -142,7 +157,7 @@ export async function clearCache() {
 	return keys.filter((k) => k.startsWith(PREFIX)).length;
 }
 
-// { videos, bytes } for the options page
+/** { videos, bytes } of what is saved. Not used by the add-on yet: the options page has its own copy. */
 export async function cacheStats() {
 	const index = await readIndex();
 	const entries = Object.values(index);

@@ -1,22 +1,29 @@
+/**
+ * @fileoverview Innertube backend: reads a video's comments and replies the way YouTube's own page does, so the user
+ * needs no key. The only cap is the scan limit, which counts top-level comments.
+ * Runs in: the background script. Used by: background.js (fetchComments); dataapi.js offers the same contract.
+ * Sections: constants, scanning, finding tokens in responses, parsing comments, network requests.
+ */
+
+// These two values date from 2021 and can go stale: if requests start failing, check them first.
 const INNERTUBE_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 const INNERTUBE_CLIENT_NAME = "WEB";
 const INNERTUBE_CLIENT_VERSION = "2.20211129.09.00";
 
 // How many top-level comments are scanned when the user never chose a number.
+// Keep in sync: DEFAULTS.maxResults in options/options.js.
 export const DEFAULT_SCAN_LIMIT = 500;
-const REPLY_CONCURRENCY = 4;
+const REPLY_CONCURRENCY = 4; // reply threads loaded at the same time
 
-// Scans the video's comments (in YouTube's own order) until `limit` top-level comments have been
-// read or the list ends, and hands every parsed comment to onBatch as it arrives, so the caller can
-// show results long before a huge scan finishes. Replies are fetched alongside, never counted in
-// `limit`, and not at all when excludeReplies is set.
-//
-// `sort` is "top" (YouTube's default) or "newest". Resolves to { scanned, stopped, error, sort }:
-//   stopped: "end" (no more comments) | "limit" | "aborted" | "error"
-//   error:   message when stopped is "error", or when only some reply threads failed
-//   sort:    the order actually read; "top" when "newest" was asked for but YouTube's response had
-//            no sort menu to switch with (with strictSort nothing is read then)
-// Throws if nothing could be read at all (bad first response), so the caller can retry later.
+// ---- Scanning ----
+// Reading a video's comments page by page, with each comment's replies loaded alongside.
+
+/**
+ * Reads comments until `limit` top-level comments or the end, handing each parsed comment to onBatch. Replies are
+ * fetched alongside and not counted in `limit`. `sort` is "top" or "newest" (it falls back to top when the sort menu
+ * is missing, unless strictSort). Resolves to { scanned, stopped, error, sort }, where stopped is "end", "limit",
+ * "aborted" or "error"; throws if not even the first page could be read.
+ */
 export async function fetchComments(videoId, options = {}) {
 	const {
 		limit = DEFAULT_SCAN_LIMIT,
@@ -126,7 +133,7 @@ export async function fetchComments(videoId, options = {}) {
 	return { scanned, stopped, error, sort: usedSort };
 }
 
-// Runs at most `max` async tasks at once; each call resolves with its own task's result
+/** Runs at most `max` async tasks at once; each call resolves with its own task's result. */
 function makeLimiter(max) {
 	let active = 0;
 	const queue = [];
@@ -148,10 +155,13 @@ function makeLimiter(max) {
 		});
 }
 
-// A continuation token sits in one of two places: on the item's own endpoint (the list loads
-// itself when scrolled into view) or on a "Show more replies" button's command. Reading only the
-// first shape is what makes a thread with dozens of replies stop after the first page
-// (Scrubber's source describes exactly this), so look for the token wherever it is.
+// ---- Finding tokens and entries in a response ----
+// Digging continuation tokens, the sort menu and comment items out of YouTube's deeply nested responses.
+
+/**
+ * The first continuation token inside a node, searched up to 12 levels deep. A token is either on the item's own
+ * endpoint or on a "Show more replies" button, so a plain walk finds both.
+ */
 function findToken(node, depth = 0) {
 	if (!node || typeof node !== "object" || depth > 12) return null;
 	const token = node.continuationCommand?.token;
@@ -163,10 +173,11 @@ function findToken(node, depth = 0) {
 	return null;
 }
 
-// The sort menu (Top / Newest) sits in the first page of comments; each option that is not the
-// selected one carries a continuation token for the list in that order. The titles are translated,
-// so options are told apart by position: Top is listed first and is selected by default, "Newest
-// first" is last. Shape taken from Scrubber's source, not verified against live YouTube data.
+/**
+ * Looks in the first page's sort menu for the Newest option: { token, current }, where current means the page is
+ * already in that order. Each unselected option carries a continuation token. Options are told apart by position
+ * because their titles are translated: Top first, Newest last. Shape taken from Scrubber's source, not verified.
+ */
 function findNewestSort(response) {
 	const menu = findByKey(response, "sortFilterSubMenuRenderer");
 	const options = menu?.subMenuItems;
@@ -182,6 +193,7 @@ function findNewestSort(response) {
 	return { token: null, current: false };
 }
 
+/** The first value stored under `key` anywhere in a node, searched up to 14 levels deep. */
 function findByKey(node, key, depth = 0) {
 	if (!node || typeof node !== "object" || depth > 14) return null;
 	if (node[key]) return node[key];
@@ -192,6 +204,10 @@ function findByKey(node, key, depth = 0) {
 	return null;
 }
 
+/**
+ * The response's entity updates indexed by entityKey. In the current format a comment's data lives there, apart from
+ * its thread.
+ */
 function mutationMapOf(response) {
 	const mutations =
 		response?.frameworkUpdates?.entityBatchUpdate?.mutations || [];
@@ -202,9 +218,10 @@ function mutationMapOf(response) {
 	return map;
 }
 
-// The first page carries several endpoints (a header with the sort menu, then the comments), later
-// pages carry one. Everything that is not a comment thread or a continuation is ignored by callers,
-// so simply read all of them.
+/**
+ * All items of a response. The first page has several endpoints (sort menu, comments) and later pages have one, so
+ * all of them are read.
+ */
 function continuationItemsOf(response) {
 	const items = [];
 	for (const endpoint of response?.onResponseReceivedEndpoints || []) {
@@ -216,6 +233,14 @@ function continuationItemsOf(response) {
 	return items;
 }
 
+// ---- Parsing one comment ----
+// Turning YouTube's comment data, in its current or its older format, into the comment object the rest of the add-on
+// uses.
+
+/**
+ * Parses one comment thread, in either the older commentRenderer format or the current commentViewModel format (whose
+ * data is in the mutation map), into the add-on's comment object. null when it cannot be read.
+ */
 function commentFromThread(item, mutationMap) {
 	const commentThreadRenderer = item.commentThreadRenderer;
 	if (commentThreadRenderer.comment) {
@@ -250,20 +275,20 @@ function commentFromThread(item, mutationMap) {
 	return null;
 }
 
-// Extra per-comment details that can be shown next to the text. All optional; empty string / false
-// when YouTube doesn't send them (e.g. no likes yet).
-//   channelId  - used to look up the author's display name (displayName in the payload is the @handle)
-//   likes      - already abbreviated by YouTube, e.g. "188K"
-//   replies    - e.g. "961"
-//   published  - e.g. "10 months ago"
+/**
+ * A like or reply count as the text YouTube shows; empty when it is missing or "0", so nothing is displayed for it.
+ */
 function cleanCount(value) {
 	if (value === undefined || value === null) return "";
 	const text = String(value).trim();
 	return text === "0" ? "" : text;
 }
 
-// Current format: commentEntityPayload = { author: { channelId, isVerified, isCreator },
-//   toolbar: { likeCountNotliked, replyCount }, properties: { publishedTime } }
+/**
+ * The optional extras (channelId, likes, replies, published, badges) from the current format: commentEntityPayload =
+ * { author: { channelId, isVerified, isCreator }, toolbar: { likeCountNotliked, replyCount }, properties: {
+ * publishedTime } }. Empty when YouTube does not send them.
+ */
 function infoFromEntity(payload) {
 	const author = payload?.author;
 	const toolbar = payload?.toolbar;
@@ -283,14 +308,17 @@ function infoFromEntity(payload) {
 	};
 }
 
-// Only https image URLs are ever passed on to the page
+/** Only https image URLs are ever passed on to the page; anything else becomes an empty string. */
 export function httpsUrl(url) {
 	if (typeof url !== "string") return "";
 	if (url.startsWith("//")) url = "https:" + url;
 	return url.startsWith("https://") ? url : "";
 }
 
-// Legacy format (best effort, not verified against live data): commentRenderer
+/**
+ * The same extras from the older commentRenderer format. Best effort: not verified against live data, and it has no
+ * reply count.
+ */
 function infoFromRenderer(cr) {
 	const badge = cr?.authorCommentBadge?.authorCommentBadgeRenderer;
 	const isArtist = badge?.icon?.iconType === "OFFICIAL_ARTIST_BADGE";
@@ -314,8 +342,10 @@ function infoFromRenderer(cr) {
 // Formatting is normalised to [{ start, end, bold, italic, strikethrough }] where start/end
 // are offsets into the comment text (UTF-16 code units, same as the format YouTube sends).
 
-// New format: content = { content, styleRuns: [{ startIndex, length, italic, strikethrough, weightLabel }] }
-// Comments mark bold as FONT_WEIGHT_MEDIUM; FONT_WEIGHT_BOLD is accepted too.
+/**
+ * New format: content = { content, styleRuns: [{ startIndex, length, italic, strikethrough, weightLabel }] }.
+ * Comments mark bold as FONT_WEIGHT_MEDIUM; FONT_WEIGHT_BOLD is accepted too.
+ */
 function styleRunsFromContent(content) {
 	const runs = content?.styleRuns;
 	if (!Array.isArray(runs)) return [];
@@ -335,7 +365,7 @@ function styleRunsFromContent(content) {
 	return styles;
 }
 
-// Legacy format: contentText.runs = [{ text, bold, italics, strikethrough }]
+/** Legacy format: contentText.runs = [{ text, bold, italics, strikethrough }]. */
 function styleRunsFromLegacyRuns(runs) {
 	if (!Array.isArray(runs)) return [];
 	const styles = [];
@@ -356,8 +386,11 @@ function styleRunsFromLegacyRuns(runs) {
 	return styles;
 }
 
-// Legacy runs: { text } for text, { emoji: { emojiId, shortcuts, image: { thumbnails }, isCustomEmoji } } for emoji.
-// Emoji runs have no `text`, so give them one (":_name:" for custom emoji, the character for Unicode emoji).
+/**
+ * The text of one legacy run. Runs are { text } for text and { emoji: { emojiId, shortcuts, image, isCustomEmoji } }
+ * for emoji; emoji runs have no `text`, so they get one: the first shortcut (such as ":name:") for custom emoji, the
+ * character itself for Unicode emoji.
+ */
 function legacyRunText(run) {
 	if (typeof run.text === "string") return run.text;
 	if (run.emoji) {
@@ -368,12 +401,15 @@ function legacyRunText(run) {
 	return "";
 }
 
+/** The text of all legacy runs joined together. */
 function legacyRunsToText(runs) {
 	return Array.isArray(runs) ? runs.map(legacyRunText).join("") : "";
 }
 
-// Picks an https image URL, preferring the smallest source that is at least minWidth wide
-// (emoji are shown at about text height, so the biggest source would be wasteful).
+/**
+ * Picks an https image URL, preferring the smallest source that is at least minWidth wide (emoji are shown at about
+ * text height, so the biggest source would be wasteful).
+ */
 function pickImageUrl(sources, minWidth = 48) {
 	if (!Array.isArray(sources)) return null;
 	const candidates = sources
@@ -393,9 +429,11 @@ function pickImageUrl(sources, minWidth = 48) {
 
 // Emoji are normalised to [{ start, end, url, custom }] using the same offsets as the style runs.
 
-// New format: attachmentRuns = [{ startIndex, length, element: { type: { imageType: { image: { sources } } } } }].
-// Custom emoji cover their ":name:" placeholder in the text; Unicode emoji cover the emoji character.
-// Runs with length 0 are other attachments (badges etc.) and are ignored.
+/**
+ * New format: attachmentRuns = [{ startIndex, length, element: { type: { imageType: { image: { sources } } } } }].
+ * Custom emoji cover their ":name:" placeholder; Unicode emoji cover the character itself. Runs of length 0 are other
+ * attachments and are ignored.
+ */
 function emojiRunsFromContent(content) {
 	const runs = content?.attachmentRuns;
 	if (!Array.isArray(runs)) return [];
@@ -418,7 +456,7 @@ function emojiRunsFromContent(content) {
 	return emojis;
 }
 
-// Legacy format: contentText.runs entries that have an `emoji` object.
+/** Legacy format: the contentText.runs entries that have an `emoji` object. */
 function emojiRunsFromLegacyRuns(runs) {
 	if (!Array.isArray(runs)) return [];
 	const emojis = [];
@@ -440,6 +478,11 @@ function emojiRunsFromLegacyRuns(runs) {
 	return emojis;
 }
 
+/**
+ * The token for the first page of comments, from the video page's data (it sits in the "comment-item-section").
+ * Undefined when that section has no continuation, for example when comments are turned off; throws if the page data
+ * has an unexpected shape.
+ */
 function commentsContinuationToken(videoResponse) {
 	const response = Array.isArray(videoResponse)
 		? videoResponse.find((e) => e.response).response
@@ -452,6 +495,10 @@ function commentsContinuationToken(videoResponse) {
 		?.continuationEndpoint.continuationCommand.token;
 }
 
+// ---- Network requests ----
+// Calls to YouTube, with retries and timeouts.
+
+/** Loads the video page's data as JSON (pbj=1 asks for that instead of HTML). */
 async function fetchVideo(videoId, signal) {
 	return await fetchJson(
 		`https://www.youtube.com/watch?v=${videoId}&pbj=1`,
@@ -466,6 +513,10 @@ async function fetchVideo(videoId, signal) {
 	);
 }
 
+/**
+ * Calls YouTube's internal "next" endpoint with a continuation token. Every page of comments and replies is loaded
+ * this way.
+ */
 async function fetchNext(continuation, signal) {
 	const body = {
 		context: {
@@ -490,12 +541,16 @@ async function fetchNext(continuation, signal) {
 	);
 }
 
-// A long scan makes thousands of requests; one hiccup (429, 5xx, dropped connection) must not
-// throw away everything read so far, so transient failures are retried with a growing pause.
-// Exported so tests can shrink the waits. timeoutMs: a request that hangs must not stall a scan
-// that is meant to run for minutes (CommenTime gives every request 15 s as well).
+/**
+ * Retry and timeout settings for fetchJson: up to `attempts` tries, a pause that doubles from baseMs, and a timeout
+ * for each request. Exported so tests can shrink the waits.
+ */
 export const net = { attempts: 3, baseMs: 600, timeoutMs: 20000 };
 
+/**
+ * Fetches JSON, retrying transient failures (HTTP 429, 5xx, a dropped connection or a timeout) with a growing pause.
+ * Other HTTP errors fail at once. `signal` cancels it.
+ */
 async function fetchJson(url, init, signal) {
 	let lastError;
 	for (let attempt = 0; attempt < net.attempts; attempt++) {
@@ -522,6 +577,10 @@ function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * The continuation token that loads a comment's replies, from whichever shape the reply section has; null when the
+ * comment has no replies.
+ */
 function extractReplyToken(item) {
 	const ctr = item.commentThreadRenderer;
 	if (!ctr) return null;
@@ -544,6 +603,10 @@ function extractReplyToken(item) {
 	return repliesToken || null;
 }
 
+/**
+ * Loads all replies of one comment by following continuation tokens until they run out, in the same shape as
+ * top-level comments. They do not count towards the limit.
+ */
 async function fetchReplies(token, signal) {
 	const replies = [];
 	let currentToken = token;

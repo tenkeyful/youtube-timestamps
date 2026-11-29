@@ -1,45 +1,41 @@
-// CONFIGURATION // cuz this add-on is experimental, subject to future changes
-const PREVIEW_DEFAULT_WIDTH = 320;
-const PREVIEW_MAX_HEIGHT = 175;
-const PREVIEW_MIN_HEIGHT = 40;
-// Vertical margins between the header, text and button. They are part of the card's content, so the
-// cap has to include them or the button at the bottom gets pushed out of the card.
-const PREVIEW_MARGINS_TOTAL = 24;
-const PREVIEW_AVATAR_SIZE = 24; // matches the avatar's CSS width/height
-const PREVIEW_BORDER_SIZE = 2;
-const PREVIEW_TOOLTIP_MARGIN = 12;
-const PREVIEW_MARGIN = 10;
-const PREVIEW_WIDTH_PADDING = 5;
-const WHEEL_SWITCH_THRESHOLD = 100;
-const WHEEL_DEBOUNCE_MS = 400;
-const SCROLL_TOLERANCE = 1;
-const TIME_TOLERANCE = 0.5;
-const OVERLAY_FADE_DURATION = 500;
+/**
+ * @fileoverview Content script for YouTube watch pages: shows a video's timestamp comments as dots on the progress
+ * bar, as a hover preview card, and as overlays that pop up during playback. The comments come from
+ * background/background.js.
+ * Runs in: the page, on https://www.youtube.com/*, loaded by manifest.json together with content.css and, before this
+ * file, content/icons.js (the badge icons, made from SVG files by a script). It sends
+ * fetchTimeComments, releaseTimeComments and keepAlive to the background and receives timeCommentsUpdate. The display
+ * settings are read from storage.sync once at start-up, so a change on the options page applies after the YouTube tab
+ * is reloaded.
+ * Sections: overlay state, page lifecycle state, settings, page lifecycle, loading comments, page helpers, live
+ * overlays, comment text, author line and overlay elements, dots on the progress bar, hover preview card, small
+ * helpers, start-up.
+ * Keep in sync: the starting values in the settings block are the defaults in DEFAULTS in options/options.js; the
+ * timestamp rules are also in background/timestamps.js; every yts- class used here needs a rule in content.css.
+ */
 
-// LIVE OVERLAY //
-let timeComments = [];
-let activeOverlays = [];
-let lastVideoTime = 0;
-let overlayContainer = null;
+// ---- Overlay state ----
+// What the live overlays need: the comments they may show, the overlays now on screen and the container that holds
+// them.
 
-// LIFECYCLE //
-// The add-on follows what is actually on screen instead of trusting YouTube's navigation
-// events to arrive in a predictable order (they don't, e.g. around the miniplayer).
+let timeComments = []; // comments the overlays may show (after the overlay N+ filter), one entry per timestamp
+let activeOverlays = []; // overlays on screen: { element, slot, commentId, timestamp, startTime, leaving }
+let lastVideoTime = 0; // playback time at the previous timeupdate
+const handledMoments = new Map(); // "commentId:timestamp" -> its time (s): shown or skipped, so not tried again
+let overlayContainer = null; // the element inside the player that holds the overlay slots
+
+// ---- Page lifecycle state ----
+// Follows what is on screen rather than YouTube's navigation events, whose order is not reliable (for example around
+// the miniplayer). These variables record what the add-on is currently showing.
+
 const DEBUG = false; // true = log lifecycle decisions to the page console
-const WATCHDOG_INTERVAL_MS = 500; // how often the page is re-checked
-const HIT_RADIUS_PX = 8; // how close (px) the cursor must be to a dot to hover it
-const HIT_BAND_ABOVE_PX = 24; // YouTube's own hover zone reaches well above the thin bar
-const HIT_BAND_BELOW_PX = 8;
-const COMMENT_CACHE_TTL_MS = 10 * 60 * 1000;
-const COMMENT_CACHE_MAX = 5;
-const RETRY_DELAY_MS = 8000;
 
 let activeVideoId = null; // video the add-on is currently showing comments for
 let commentsReady = false; // comments for activeVideoId are loaded
 let dotComments = []; // what the progress bar shows
 let loadToken = 0; // bumped on every (de)activation; cancels stale async work
-let retryVideoId = null;
-let retryAt = 0;
+let retryVideoId = null; // a video whose comments failed to load...
+let retryAt = 0; // ...and the time before which sync() does not ask for them again
 let pendingMeta = null; // { video, handler } waiting for loadedmetadata
 let hoveredDot = null; // dot the preview is currently anchored to
 let previewRaf = 0; // requestAnimationFrame id of the preview layout loop
@@ -48,20 +44,27 @@ let hoveredEntry = null; // dot the cursor is currently over
 const hookedPlayers = new WeakSet(); // players that already have our mouse listeners
 let playerObserver = null; // watches the player for our dots layer being removed
 let observedPlayer = null;
-let reattachQueued = false;
+let reattachQueued = false; // an ensureAttached() is already scheduled for the next frame
 let builtDuration = 0; // video duration the current dots were positioned with
 let awayFromWatch = false; // true while off the watch page (e.g. playing in the miniplayer)
-let lastHoverLog = 0;
-const openCommentInNewTab = createDebouncedCommentOpener();
-const commentCache = new Map(); // videoId -> { comments, at }
+let lastHoverLog = 0; // debug only: when a missed hover was last logged
+const openCommentInNewTab = createDebouncedCommentOpener(); // middle-click on a dot
+const commentCache = new Map(); // videoId -> { comments, at, complete }: lists kept in this page for a while
 
+/** Logs to the page console, but only while DEBUG is true. */
 function log(...args) {
 	if (DEBUG) console.log("[youtube-timestamps]", ...args);
 }
 
-// OPTIONS MENU //
+// ---- Settings (loaded from the options page) ----
+// The display settings. Each starts at its default and is replaced by the saved value when that is valid; see
+// optionsReady below. Keep in sync: the defaults are listed in DEFAULTS in options/options.js.
+
 let OVERLAY_DURATION = 4000;
 let MAX_CONCURRENT_OVERLAYS = 3;
+// A moment where more comments than this arrive at once shows no overlays at all. null = never skip: the most liked
+// ones are shown, up to MAX_CONCURRENT_OVERLAYS.
+let OVERLAY_CROWD_LIMIT = null;
 let OVERLAY_OPACITY = 1;
 // Comments with this many timestamps or more are hidden (null = off)
 let HIDE_DOTS_MIN_TIMESTAMPS = null;
@@ -88,6 +91,21 @@ let SHOW_LIKES = false;
 let SHOW_REPLIES = false;
 let SHOW_PUBLISHED = false;
 let SHOW_BADGES = false;
+// Where the hover preview sits next to YouTube's thumbnail tooltip: "above", "right" or "left". When the chosen side has
+// no room inside the progress bar, PREVIEW_FALLBACK decides: "above", or "opposite" (the other side, if that fits).
+// Which Verified badge to draw: "classic" (a circle with a check, still used in the comment section) or "new" (the
+// scalloped one YouTube is rolling out). Both come from icons.js.
+let VERIFIED_BADGE_STYLE = "classic";
+let PREVIEW_PLACEMENT = "above";
+let PREVIEW_FALLBACK = "above";
+// Size of the hover preview. No width (null) means as wide as YouTube's own thumbnail preview, see getTooltipBgWidth.
+// The height is the card's cap in px without the stats line, which adds a few pixels; the comment text scrolls beyond it.
+let PREVIEW_WIDTH = null;
+let PREVIEW_MAX_HEIGHT = 200;
+// How close (px) the cursor must be to the dots to hover them: sideways to a dot, and above the thin progress bar
+// (YouTube's own hover zone reaches well above it). The reach below the bar is fixed, see HIT_BAND_BELOW_PX.
+let HOVER_RADIUS = 8;
+let HOVER_REACH_ABOVE = 24;
 let FULLSCREEN_SCALE = null; // explicit full screen size; null = scale automatically
 // Automatic full screen scaling: overlays grow with the player so they keep about the same
 // share of the screen, instead of shrinking to a corner when the video gets big.
@@ -95,6 +113,11 @@ const FULLSCREEN_AUTO_REFERENCE_HEIGHT = 540; // player height (px) at which the
 const FULLSCREEN_AUTO_MAX = 3;
 const OVERLAY_BOTTOM_OFFSET_MIN = 70; // px kept clear above the controls for bottom positions
 
+/**
+ * Reads the display settings once. A missing or unusable value keeps the default set above, and overlays already on
+ * screen take the new opacity. Resolves when done, so activate() can wait for it; there is no change listener, so a
+ * saved change applies after the tab is reloaded.
+ */
 const optionsReady = browser.storage.sync
 	.get([
 		"maxConcurrentOverlays",
@@ -112,6 +135,14 @@ const optionsReady = browser.storage.sync
 		"showBadges",
 		"overlayWidthMode",
 		"overlayAnimationAxis",
+		"previewPlacement",
+		"previewFallback",
+		"verifiedBadgeStyle",
+		"previewWidth",
+		"previewMaxHeight",
+		"hoverRadius",
+		"hoverReachAbove",
+		"overlayCrowdLimit",
 	])
 	.then((items) => {
 		if (OVERLAY_POSITIONS.includes(items.overlayPosition)) {
@@ -129,6 +160,44 @@ const optionsReady = browser.storage.sync
 		}
 		OVERLAY_WIDTH_FIT = items.overlayWidthMode === "fit";
 		OVERLAY_SLIDE_HORIZONTAL = items.overlayAnimationAxis === "horizontal";
+		if (
+			items.previewPlacement === "right" ||
+			items.previewPlacement === "left"
+		) {
+			PREVIEW_PLACEMENT = items.previewPlacement;
+		}
+		PREVIEW_FALLBACK =
+			items.previewFallback === "opposite" ? "opposite" : "above";
+		VERIFIED_BADGE_STYLE =
+			items.verifiedBadgeStyle === "new" ? "new" : "classic";
+		if (
+			Number.isInteger(items.previewWidth) &&
+			items.previewWidth >= 150 &&
+			items.previewWidth <= 800
+		) {
+			PREVIEW_WIDTH = items.previewWidth;
+		}
+		if (
+			Number.isInteger(items.previewMaxHeight) &&
+			items.previewMaxHeight >= 100 &&
+			items.previewMaxHeight <= 500
+		) {
+			PREVIEW_MAX_HEIGHT = items.previewMaxHeight;
+		}
+		if (
+			Number.isInteger(items.hoverRadius) &&
+			items.hoverRadius >= 2 &&
+			items.hoverRadius <= 30
+		) {
+			HOVER_RADIUS = items.hoverRadius;
+		}
+		if (
+			Number.isInteger(items.hoverReachAbove) &&
+			items.hoverReachAbove >= 0 &&
+			items.hoverReachAbove <= 80
+		) {
+			HOVER_REACH_ABOVE = items.hoverReachAbove;
+		}
 		SHOW_LIKES = items.showLikes === true;
 		SHOW_REPLIES = items.showReplies === true;
 		SHOW_PUBLISHED = items.showPublished === true;
@@ -159,6 +228,13 @@ const optionsReady = browser.storage.sync
 			MAX_CONCURRENT_OVERLAYS = items.maxConcurrentOverlays;
 		}
 		if (
+			Number.isInteger(items.overlayCrowdLimit) &&
+			items.overlayCrowdLimit >= 2 &&
+			items.overlayCrowdLimit <= 1000
+		) {
+			OVERLAY_CROWD_LIMIT = items.overlayCrowdLimit;
+		}
+		if (
 			items.hasOwnProperty("overlayDuration") &&
 			typeof items.overlayDuration === "number"
 		) {
@@ -171,24 +247,25 @@ const optionsReady = browser.storage.sync
 			OVERLAY_OPACITY = items.overlayOpacity;
 		}
 
-		const existing = document.querySelectorAll(
-			".__youtube-timestamps__live-overlay",
-		);
+		const existing = document.querySelectorAll(".yts-live-overlay");
 		existing.forEach((el) => {
 			el.style.setProperty("--yt-user-opacity", String(OVERLAY_OPACITY));
 		});
 	})
 	.catch((err) => {});
 
-// Decides what the add-on should be doing right now and fixes any difference. Safe to call
-// at any time, any number of times: on navigation events, on a timer, on script load.
+// ---- Page lifecycle ----
+// Deciding which video the add-on is showing, starting and stopping it, and keeping the dots attached to the player.
+
+/**
+ * Decides what the add-on should be doing right now and fixes any difference. Safe to call at any time, any number of
+ * times: on navigation events, on a timer, on script load.
+ */
 async function sync() {
 	const watchId = getVideoId();
 
 	if (!watchId) {
-		// Not on a watch page (home, subscriptions, ...). The player may be sitting in the
-		// miniplayer and come back, so keep everything that is loaded and attached; just make
-		// sure nothing pops up or stays on screen meanwhile.
+		// Not a watch page: the player may be in the miniplayer, so keep what is loaded but hide anything on screen.
 		if (overlayContainer || hoveredEntry) {
 			log("left watch page, pausing overlays and preview");
 			removeOverlayContainer();
@@ -222,6 +299,11 @@ async function sync() {
 	ensureAttached();
 }
 
+/**
+ * Starts showing comments for a video: stops whatever was running, loads the comments (waiting for the player and the
+ * settings too), then builds the dots. It does nothing if the page moved on in the meantime, and after a failed load
+ * sync() tries again after 8 seconds.
+ */
 async function activate(videoId) {
 	deactivate();
 	const token = loadToken;
@@ -240,7 +322,7 @@ async function activate(videoId) {
 		log("loading comments failed, will retry");
 		activeVideoId = null;
 		retryVideoId = videoId;
-		retryAt = Date.now() + RETRY_DELAY_MS;
+		retryAt = Date.now() + 8000; // wait 8 s before asking again
 		return;
 	}
 
@@ -266,6 +348,10 @@ async function activate(videoId) {
 	addTimeComments(dotComments, token);
 }
 
+/**
+ * Stops everything for the current video: cancels pending work, tells the background it can stop scanning, and
+ * removes the dots, overlays and preview.
+ */
 function deactivate() {
 	loadToken++;
 	if (activeVideoId) releaseComments(activeVideoId);
@@ -280,8 +366,10 @@ function deactivate() {
 	hidePreview();
 }
 
-// Makes sure the UI is attached to the current player and sized correctly. Cheap when everything
-// is fine, so it runs on a timer, on resize/fullscreen, and whenever our layer gets removed.
+/**
+ * Makes sure the UI is attached to the current player and sized correctly. Cheap when everything is fine, so it runs
+ * on a timer, on resize and fullscreen changes, and whenever our layer gets removed.
+ */
 function ensureAttached() {
 	if (!commentsReady || !getVideoId()) return;
 	const player = getPlayer();
@@ -314,7 +402,7 @@ function ensureAttached() {
 		return;
 	}
 
-	const layers = document.querySelectorAll(".__youtube-timestamps__dots");
+	const layers = document.querySelectorAll(".yts-dots");
 	if (
 		layers.length !== 1 ||
 		layers[0].parentElement !== getDotsMountPoint(player)
@@ -327,13 +415,18 @@ function ensureAttached() {
 	layoutDots(layers[0]);
 }
 
+/** Hides or shows the dots without removing them, so they come back with the player. */
 function setDotsHidden(hidden) {
 	const display = hidden ? "none" : "";
-	document.querySelectorAll(".__youtube-timestamps__dots").forEach((dots) => {
+	document.querySelectorAll(".yts-dots").forEach((dots) => {
 		if (dots.style.display !== display) dots.style.display = display;
 	});
 }
 
+/**
+ * Removes and rebuilds the dots, then checks again shortly after, because the player may still be settling into its
+ * new size.
+ */
 function rebuildDots() {
 	removeDots();
 	addTimeComments(dotComments);
@@ -341,12 +434,12 @@ function rebuildDots() {
 	for (const delay of [150, 400, 900]) setTimeout(scheduleReattach, delay);
 }
 
-// Brings the dots up to date with a fuller list WITHOUT tearing anything down: dots that already
-// exist stay the same elements, new times are added, and an open preview stays open. (A rebuild
-// closes the preview and redraws every dot, which is wrong to do every few seconds while a long
-// scan keeps sending updates.) Anything unusual falls back to a full rebuild.
+/**
+ * Updates the dots in place for a fuller list: existing dots stay, new times are added and an open preview stays open
+ * (a rebuild would close it). Anything unusual falls back to a full rebuild.
+ */
 function updateDots(comments) {
-	const dots = document.querySelector(".__youtube-timestamps__dots");
+	const dots = document.querySelector(".yts-dots");
 	const duration = getVideo()?.duration;
 	if (
 		!dots ||
@@ -382,12 +475,9 @@ function updateDots(comments) {
 		const changed = commentsAtTime.length !== entry.commentsAtTime.length;
 		entry.commentsAtTime = commentsAtTime;
 		entry.index = Math.min(entry.index, commentsAtTime.length - 1);
-		entry.el.classList.toggle(
-			"__youtube-timestamps__dot--multiple",
-			commentsAtTime.length > 1,
-		);
+		entry.el.classList.toggle("yts-dot-multiple", commentsAtTime.length > 1);
 		if (changed && entry === hoveredEntry) {
-			const nav = document.querySelector(".__youtube-timestamps__preview__nav");
+			const nav = document.querySelector(".yts-preview-nav");
 			if (nav) {
 				nav.textContent = `${entry.index + 1} of ${commentsAtTime.length} comments`;
 				nav.style.display = commentsAtTime.length > 1 ? "block" : "none";
@@ -397,6 +487,7 @@ function updateDots(comments) {
 	layoutDots(dots);
 }
 
+/** Calls ensureAttached() on the next animation frame, at most once per frame. */
 function scheduleReattach() {
 	if (reattachQueued) return;
 	reattachQueued = true;
@@ -406,19 +497,29 @@ function scheduleReattach() {
 	});
 }
 
-// YouTube tears down and rebuilds parts of the player. If that takes our layer with it, put it
-// back right away instead of waiting for the next timer tick.
+/**
+ * YouTube tears down and rebuilds parts of the player. If that takes our layer with it, this puts it back right away
+ * instead of waiting for the next timer tick.
+ */
 function observePlayer(player) {
 	if (observedPlayer === player && playerObserver) return;
 	playerObserver?.disconnect();
 	observedPlayer = player;
 	playerObserver = new MutationObserver(() => {
-		if (commentsReady && !document.querySelector(".__youtube-timestamps__dots"))
+		if (commentsReady && !document.querySelector(".yts-dots"))
 			scheduleReattach();
 	});
 	playerObserver.observe(player, { childList: true, subtree: true });
 }
 
+// ---- Loading comments from the background script ----
+// Asking the background for a video's comments, keeping a long scan alive, and swapping in fuller lists as they
+// arrive.
+
+/**
+ * The video's timestamp comments: a finished answer kept in this page for 10 minutes, otherwise whatever the
+ * background returns (starting the keep-alive pings when its scan is still running). null when loading failed.
+ */
 async function loadComments(videoId) {
 	const cached = commentCache.get(videoId);
 	// An unfinished scan is never served from here: asking the background again attaches to the
@@ -426,7 +527,7 @@ async function loadComments(videoId) {
 	if (
 		cached &&
 		cached.complete &&
-		Date.now() - cached.at < COMMENT_CACHE_TTL_MS
+		Date.now() - cached.at < 10 * 60 * 1000 // reuse for 10 minutes
 	) {
 		log("comments from cache", videoId);
 		return cached.comments;
@@ -440,22 +541,27 @@ async function loadComments(videoId) {
 	return result.comments;
 }
 
-// While the background is still scanning, tell it we are here every 20 s. That keeps its page from
-// being suspended mid-scan, and its answer tells us if the scan was lost or finished without us
-// hearing about it, in which case we ask again (which returns the finished list or starts over).
+// While the background still scans, ping it every 20 s so Firefox does not suspend it. Its answer says if the scan
+// was lost or finished unseen, and then we ask again.
 const KEEP_ALIVE_MS = 20000;
 let keepAliveTimer = null;
 
+/** Starts pinging the background every KEEP_ALIVE_MS while it still scans this video. */
 function startKeepAlive(videoId) {
 	stopKeepAlive();
 	keepAliveTimer = setInterval(() => pingBackground(videoId), KEEP_ALIVE_MS);
 }
 
+/** Stops the pings. */
 function stopKeepAlive() {
 	if (keepAliveTimer !== null) clearInterval(keepAliveTimer);
 	keepAliveTimer = null;
 }
 
+/**
+ * One ping. If the background says the scan was lost, or finished without us seeing the result, asks for the comments
+ * again.
+ */
 async function pingBackground(videoId) {
 	if (videoId !== activeVideoId) return stopKeepAlive();
 	let reply = null;
@@ -471,15 +577,17 @@ async function pingBackground(videoId) {
 		applyCommentsUpdate(videoId, result.comments, result.done);
 }
 
+/** Keeps a video's comments in this page for a while, at most 5 videos, with whether the scan was complete. */
 function cacheComments(videoId, comments, complete) {
 	commentCache.set(videoId, { comments, at: Date.now(), complete });
-	while (commentCache.size > COMMENT_CACHE_MAX) {
+	while (commentCache.size > 5) {
+		// keep at most 5 videos
 		commentCache.delete(commentCache.keys().next().value);
 	}
 }
 
-// A long scan keeps going in the background after the first answer and sends fuller lists as it
-// finds more. Swap them in and rebuild the dots; the overlays read `timeComments` live.
+// A long scan keeps going in the background after the first answer and sends fuller lists as it finds more.
+// They are swapped in by applyCommentsUpdate; the overlays read `timeComments` live.
 browser.runtime.onMessage.addListener((message) => {
 	if (message?.type === "timeCommentsUpdate")
 		applyCommentsUpdate(
@@ -489,6 +597,10 @@ browser.runtime.onMessage.addListener((message) => {
 		);
 });
 
+/**
+ * Takes a fuller comment list for a video (pushed by the background, or fetched again after a ping): remembers it
+ * and, if it is the video on screen, swaps it in and updates the dots when something was added.
+ */
 function applyCommentsUpdate(videoId, comments, done) {
 	if (typeof videoId !== "string" || !Array.isArray(comments)) return;
 	cacheComments(videoId, comments, done);
@@ -510,6 +622,7 @@ function applyCommentsUpdate(videoId, comments, done) {
 	if (dotComments.length !== before) updateDots(dotComments);
 }
 
+/** Tells the background this tab no longer needs the video, so it can stop a scan nobody is waiting for. */
 function releaseComments(videoId) {
 	try {
 		browser.runtime
@@ -520,9 +633,10 @@ function releaseComments(videoId) {
 	}
 }
 
-// Drops every timestamp of comments that contain `minTimestamps` or more timestamps.
-// Catches chapter lists, "best moments" lists, etc. The background script emits one
-// entry per timestamp occurrence, so entries per commentId = timestamps in that comment.
+/**
+ * Drops all timestamps of comments that have `minTimestamps` or more (chapter lists and the like). The background
+ * emits one entry per timestamp, so the entries per commentId are the timestamps in that comment.
+ */
 function filterByTimestampCount(comments, minTimestamps) {
 	if (!Array.isArray(comments)) return [];
 	if (minTimestamps == null) return comments;
@@ -534,6 +648,10 @@ function filterByTimestampCount(comments, minTimestamps) {
 	return comments.filter((tc) => counts.get(tc.commentId) < minTimestamps);
 }
 
+// ---- Page helpers ----
+// Finding the video, the player and the video's id, and the request for comments.
+
+/** The id of the video on the watch page, or null on any other page (for example when playing in the miniplayer). */
 function getVideoId() {
 	if (window.location.pathname === "/watch") {
 		return parseParams(window.location.href)["v"];
@@ -541,8 +659,10 @@ function getVideoId() {
 	return null;
 }
 
-// The watch-page player. YouTube moves one player between the watch page and the miniplayer,
-// so prefer the one inside the watch page and fall back to any #movie_player.
+/**
+ * The watch-page player. YouTube moves one player between the watch page and the miniplayer, so this prefers the one
+ * inside the watch page and falls back to any #movie_player.
+ */
 function getPlayer() {
 	return (
 		document.querySelector(
@@ -551,12 +671,15 @@ function getPlayer() {
 	);
 }
 
+/** The player's <video> element, or null. */
 function getVideo() {
 	return getPlayer()?.querySelector("video") || null;
 }
 
-// Resolves to { comments, done } (done: false while the background is still scanning), or null
-// if the background failed or never answered
+/**
+ * Asks the background for a video's comments. Resolves to { comments, done } (done is false while the background is
+ * still scanning), or null if it failed or did not answer within a minute.
+ */
 function fetchTimeComments(videoId) {
 	return new Promise((resolve) => {
 		const timer = setTimeout(() => resolve(null), 60000);
@@ -582,6 +705,14 @@ function fetchTimeComments(videoId) {
 	});
 }
 
+// ---- Live overlays (shown when playback reaches a comment) ----
+// Showing a comment as a popup when playback reaches its time: the size, the slide-in and the smooth re-layout.
+
+/**
+ * Playback moved: the comments whose timestamp is within half a second of the current time get overlays (see
+ * showOverlaysFor). Each comment is dealt with once per visit to its moment, because the half-second window spans
+ * several updates. Ignored while paused, and when the time moved by less than 0.1 s.
+ */
 function handleTimeUpdate(event) {
 	if (!getVideoId()) return; // e.g. playing in the miniplayer: no popups
 	const video = event.target;
@@ -592,15 +723,63 @@ function handleTimeUpdate(event) {
 		return;
 	}
 
-	const commentsToShow = timeComments.filter((tc) => {
-		const timeDiff = Math.abs(tc.time - currentTime);
-		return timeDiff <= TIME_TOLERANCE && !isCommentCurrentlyShown(tc);
-	});
+	// Forget comments whose moment is now more than 2 s away; seeking back to them then shows them again
+	for (const [key, time] of handledMoments) {
+		if (Math.abs(time - currentTime) > 2) handledMoments.delete(key);
+	}
 
-	commentsToShow.forEach(showLiveOverlay);
+	const nearby = timeComments.filter((tc) => {
+		const timeDiff = Math.abs(tc.time - currentTime);
+		// within half a second of the comment's time
+		return timeDiff <= 0.5 && !handledMoments.has(momentKey(tc));
+	});
+	// Marked even when already on screen, so a comment pushed off later is not brought back by the next update
+	for (const tc of nearby) handledMoments.set(momentKey(tc), tc.time);
+
+	showOverlaysFor(nearby.filter((tc) => !isCommentCurrentlyShown(tc)));
 	lastVideoTime = currentTime;
 }
 
+/** Identifies one timestamp of one comment. */
+function momentKey(comment) {
+	return comment.commentId + ":" + comment.timestamp;
+}
+
+/**
+ * Shows overlays for the comments that just reached their time. A popular moment can have hundreds of comments, far
+ * more than fit on screen: only the most liked ones are shown (the rest would push each other off at once, and every
+ * overlay is real work to build). With OVERLAY_CROWD_LIMIT set, a moment with more comments than that shows none.
+ */
+function showOverlaysFor(comments) {
+	if (OVERLAY_CROWD_LIMIT !== null && comments.length > OVERLAY_CROWD_LIMIT) {
+		return;
+	}
+	const chosen =
+		comments.length > MAX_CONCURRENT_OVERLAYS
+			? [...comments]
+					.sort((a, b) => likeCount(b) - likeCount(a))
+					.slice(0, MAX_CONCURRENT_OVERLAYS)
+			: comments;
+	chosen.forEach(showLiveOverlay);
+}
+
+/**
+ * A comment's likes as a number, from the short text shown for it ("961", "1,234", "1.2K", "3M"); 0 when there is
+ * none or it cannot be read (some languages write it differently), which keeps those comments in their original order.
+ */
+function likeCount(comment) {
+	const match = /^([\d.,]+)\s*([KMB])?$/i.exec(
+		String(comment.likes ?? "").trim(),
+	);
+	if (!match) return 0;
+	const units = { K: 1e3, M: 1e6, B: 1e9 };
+	return (
+		parseFloat(match[1].replace(/,/g, "")) *
+		(units[match[2]?.toUpperCase()] ?? 1)
+	);
+}
+
+/** Whether an overlay for this timestamp of this comment is already on screen. */
 function isCommentCurrentlyShown(comment) {
 	return activeOverlays.some(
 		(overlay) =>
@@ -609,6 +788,10 @@ function isCommentCurrentlyShown(comment) {
 	);
 }
 
+/**
+ * Shows one overlay: removes the oldest first when too many are up, slides the new one in, and removes it again after
+ * OVERLAY_DURATION.
+ */
 function showLiveOverlay(timeComment) {
 	if (activeOverlays.length >= MAX_CONCURRENT_OVERLAYS) {
 		const oldestOverlay = activeOverlays.shift();
@@ -621,7 +804,7 @@ function showLiveOverlay(timeComment) {
 	// The overlay itself is zoomed (for the size setting). Its wrapper is not, so everything that
 	// measures or animates positions can work in plain pixels.
 	const slot = document.createElement("div");
-	slot.className = "__youtube-timestamps__overlay-slot";
+	slot.className = "yts-overlay-slot";
 	slot.appendChild(overlay);
 
 	const overlayData = {
@@ -647,6 +830,7 @@ function showLiveOverlay(timeComment) {
 	}, OVERLAY_DURATION);
 }
 
+/** Whether the player is in full screen. */
 function isPlayerFullscreen(player = getPlayer()) {
 	return (
 		!!document.fullscreenElement ||
@@ -654,8 +838,10 @@ function isPlayerFullscreen(player = getPlayer()) {
 	);
 }
 
-// Size of the overlays right now: the normal size, or in full screen either the explicit
-// full screen size or the normal size scaled up with the player.
+/**
+ * Size of the overlays right now: the normal size, or in full screen either the explicit full screen size or the
+ * normal size scaled up with the player.
+ */
 function currentOverlayScale() {
 	const player = getPlayer();
 	if (!isPlayerFullscreen(player)) return OVERLAY_SCALE;
@@ -669,7 +855,10 @@ function currentOverlayScale() {
 	return OVERLAY_SCALE * auto;
 }
 
-// Bottom positions have to clear the controls, which are taller in full screen
+/**
+ * How far (px) bottom-anchored overlays must stay above the bottom edge to clear the controls, which are taller in
+ * full screen.
+ */
 function currentOverlayBottomOffset() {
 	const player = getPlayer();
 	const controls = player?.querySelector(".ytp-chrome-bottom");
@@ -682,6 +871,7 @@ function currentOverlayBottomOffset() {
 	return Math.min(Math.max(needed, OVERLAY_BOTTOM_OFFSET_MIN), 200);
 }
 
+/** Passes the current size and bottom offset to the CSS as variables, touching the page only when a value changed. */
 function setOverlayVars(container) {
 	const scale = String(Math.round(currentOverlayScale() * 1000) / 1000);
 	const bottom = currentOverlayBottomOffset() + "px";
@@ -693,17 +883,16 @@ function setOverlayVars(container) {
 	}
 }
 
-// Re-applied on resize / fullscreen changes so overlays that are already showing resize live
+/** Re-applied on resize and fullscreen changes, so overlays that are already showing resize live. */
 function applyOverlayScale() {
 	if (overlayContainer?.isConnected) setOverlayVars(overlayContainer);
 }
 
-// Overlays slide in from above when anchored to the top, from below when anchored to the bottom
-// Overlays slide in from, and back out to, the screen edge their stack is anchored to.
-//   up/down:    top stacks come in moving down and leave moving up; bottom stacks the other way round
-//   left/right: left stacks come in moving right and leave moving left; right stacks the other way round
-//               (centred stacks have no left or right edge, so they always slide up/down)
-// Each value is where the overlay starts (entering) or ends up (leaving), relative to its resting place.
+/**
+ * Overlays slide from, and back to, the screen edge their stack is anchored to. up/down: top stacks enter moving down
+ * and leave moving up, bottom stacks the reverse; left/right likewise (centred stacks always slide up/down). Each
+ * value is where the overlay starts (entering) or ends up (leaving), relative to its resting place.
+ */
 function overlayMotion() {
 	if (OVERLAY_SLIDE_HORIZONTAL && !OVERLAY_POSITION.endsWith("center")) {
 		const side = OVERLAY_POSITION.endsWith("right") ? 1 : -1;
@@ -719,9 +908,10 @@ function overlayMotion() {
 	};
 }
 
-// Smooth re-layout (the "FLIP" technique). `change` adds or removes overlays. Every overlay that is
-// still there is measured before and after; whatever moved is animated from its old position to
-// its new one, so nothing jumps.
+/**
+ * Smooth re-layout (FLIP): measures the overlays before and after `change` adds or removes some, then animates
+ * whatever moved.
+ */
 function animateReflow(change) {
 	const canAnimate =
 		typeof Element.prototype.animate === "function" &&
@@ -754,9 +944,10 @@ function animateReflow(change) {
 	}
 }
 
-// Takes a slot out of the layout without moving it, so the others can close the gap while it fades.
-// It has to be pinned to the side the stack is anchored to: the container shrinks when the slot
-// leaves, and a bottom-, right- or centre-anchored container would otherwise carry it along.
+/**
+ * Takes a slot out of the layout without moving it, so the others close the gap while it fades. It is pinned to the
+ * stack's anchored side, because the container shrinks and would otherwise carry it along.
+ */
 function pinInPlace(slot) {
 	const container = slot.parentElement;
 	if (!container) return;
@@ -786,6 +977,7 @@ function pinInPlace(slot) {
 	}
 }
 
+/** Fades an overlay out and removes it while the others close the gap. Calling it twice is harmless. */
 function removeOverlay(overlayData) {
 	if (!overlayData || !overlayData.element || overlayData.leaving) return;
 	overlayData.leaving = true;
@@ -803,18 +995,22 @@ function removeOverlay(overlayData) {
 
 	setTimeout(() => {
 		if (slot.parentNode) slot.parentNode.removeChild(slot);
-	}, OVERLAY_FADE_DURATION);
+	}, 500); // after the CSS fade-out (0.32 s) is done
 }
 
-// What counts as a timestamp: the same rules (and the same code) as background/timestamps.js, which
-// decides which comments get a dot. Read off a real YouTube thread: M:SS or H:MM:SS with a 1-2 digit
-// first number and exactly 2 digits (at most 59) after it; ASCII only; never part of a longer number
-// ("1230:30", "0:050:100:15") and not followed by "%"; never inside a link. Keep the two identical.
+// ---- Comment text: timestamps, formatting and emoji ----
+// Finding timestamps in a comment and turning its text, formatting and emoji into DOM nodes.
+
+// What counts as a timestamp; the rules are described in background/timestamps.js.
+// Keep in sync: the same two regular expressions are in that file (TIMESTAMP_SOURCE and URL_SOURCE); change both.
 const TIMESTAMP_SOURCE =
 	"(?<!\\d)(?<!\\d:)(?:\\d{1,2}:[0-5]\\d:[0-5]\\d|\\d{1,2}:[0-5]\\d)(?![\\d%])(?!:\\d)";
 const TIMESTAMP_URL_SOURCE = "\\b(?:https?:\\/\\/|www\\.)\\S+";
 
-// [{ from, to }] for every timestamp in the text, in order
+/**
+ * Where each timestamp sits in a comment, as [{ from, to }] in order. Matches inside a link are skipped. Keep in
+ * sync: findTimestamps in background/timestamps.js does the same.
+ */
 function findTimestampSpans(text) {
 	const urls = [];
 	const urlPattern = new RegExp(TIMESTAMP_URL_SOURCE, "gi");
@@ -834,14 +1030,16 @@ function findTimestampSpans(text) {
 	return spans;
 }
 
-// YouTube emoji (custom and Unicode) are images. The placeholder text (":_name:" or the
-// character) stays as alt text and as the fallback if the image fails to load.
+/**
+ * YouTube emoji (custom and Unicode) are images. The placeholder text (such as :name: or the character itself) stays
+ * as alt text and as the fallback if the image fails to load. Only https images are used.
+ */
 function createEmojiNode(emoji, fallbackText) {
 	if (typeof emoji.url !== "string" || !emoji.url.startsWith("https://")) {
 		return document.createTextNode(fallbackText);
 	}
 	const img = document.createElement("img");
-	img.className = "__youtube-timestamps__emoji";
+	img.className = "yts-emoji";
 	img.alt = fallbackText;
 	img.draggable = false;
 	img.addEventListener("error", () =>
@@ -851,8 +1049,10 @@ function createEmojiNode(emoji, fallbackText) {
 	return img;
 }
 
-// Text nodes for text.slice(from, to), split wherever the formatting changes and wrapped
-// in bold / italic / strikethrough spans.
+/**
+ * The nodes for text.slice(from, to), split wherever the formatting changes, with bold, italic and strikethrough
+ * wrapped around them and emoji as images.
+ */
 function createStyledNodes(text, styles, from, to, emojis = []) {
 	const cuts = new Set([from, to]);
 	for (const st of styles) {
@@ -880,19 +1080,18 @@ function createStyledNodes(text, styles, from, to, emojis = []) {
 			span.appendChild(node);
 			node = span;
 		};
-		if (covering.some((st) => st.strikethrough))
-			wrap("__youtube-timestamps__fmt-strike");
-		if (covering.some((st) => st.italic))
-			wrap("__youtube-timestamps__fmt-italic");
-		if (covering.some((st) => st.bold)) wrap("__youtube-timestamps__fmt-bold");
+		if (covering.some((st) => st.strikethrough)) wrap("yts-fmt-strike");
+		if (covering.some((st) => st.italic)) wrap("yts-fmt-italic");
+		if (covering.some((st) => st.bold)) wrap("yts-fmt-bold");
 		nodes.push(node);
 	}
 	return nodes;
 }
 
-// Builds the comment text as a fragment with formatting applied. Every timestamp in the
-// text is passed to createStamp(ts); if it returns an element, the (styled) timestamp
-// text goes inside it, otherwise it is rendered as ordinary text.
+/**
+ * Builds the comment text as a styled fragment. Each timestamp goes to createStamp(ts); if that returns an element,
+ * the timestamp text is put inside it, otherwise it stays plain text.
+ */
 function createStyledFragment(text, styles, createStamp, emojis) {
 	const frag = document.createDocumentFragment();
 	if (!text) return frag;
@@ -925,7 +1124,7 @@ function createStyledFragment(text, styles, createStamp, emojis) {
 	return frag;
 }
 
-// Makes a timestamp written in a comment seek the video when clicked (or activated with the keyboard)
+/** Makes a timestamp written in a comment seek the video when clicked (or activated with the keyboard). */
 function makeTimestampSeekable(span, ts) {
 	span.setAttribute("role", "button");
 	span.tabIndex = 0;
@@ -949,8 +1148,10 @@ function makeTimestampSeekable(span, ts) {
 	});
 }
 
-// The timestamp this overlay is showing gets the full highlight (accent text, background and
-// border). Any other timestamp in the same comment gets the accent text colour only. Both seek.
+/**
+ * The overlay's comment text. The timestamp this overlay is showing gets the full highlight (accent text, background
+ * and border). Any other timestamp in the same comment gets the accent text colour only. Both seek.
+ */
 function formatCommentTextWithTimestampSpans(
 	text,
 	activeTimestamp,
@@ -966,8 +1167,8 @@ function formatCommentTextWithTimestampSpans(
 
 			const span = document.createElement("span");
 			span.className = isActive
-				? "__youtube-timestamps__live-overlay__text-stamp"
-				: "__youtube-timestamps__live-overlay__text-link";
+				? "yts-live-overlay-text-stamp"
+				: "yts-live-overlay-text-link";
 			makeTimestampSeekable(span, ts);
 			return span;
 		},
@@ -975,6 +1176,10 @@ function formatCommentTextWithTimestampSpans(
 	);
 }
 
+/**
+ * Seconds for a timestamp such as "1:23" or "1:02:03", or null if it is not usable. Unlike parseTimestamp in
+ * background/timestamps.js it also accepts a bare number and uses only the last three parts.
+ */
 function parseTimestampToSeconds(ts) {
 	if (!ts || typeof ts !== "string") return null;
 	const parts = ts.split(":").map((p) => parseInt(p, 10));
@@ -991,8 +1196,75 @@ function parseTimestampToSeconds(ts) {
 	return h * 3600 + m * 60 + s;
 }
 
-// Fills `el` with the author's name (handle, display name or both, depending on the option),
-// followed by badges if enabled. `displayName` only exists when the background looked it up.
+// ---- Author line and overlay elements ----
+// Building the author name with badges, the stats line and the overlay itself.
+
+// Tags and attribute names an icon in icons.js may use; anything else in that data is ignored.
+const ICON_TAGS = [
+	"path",
+	"circle",
+	"ellipse",
+	"rect",
+	"polygon",
+	"polyline",
+	"line",
+	"g",
+];
+
+/**
+ * Draws a badge icon from the bundled data in content/icons.js (made by build-icons.mjs from SVG files). The data is
+ * plain shapes, so the icon is built with createElementNS and no markup is ever parsed. Returns null when there is no
+ * icon of that name, and the caller falls back to the plain badge.
+ */
+function createBadgeIcon(name) {
+	const icon = globalThis.YTS_ICONS?.[name];
+	if (
+		!icon ||
+		typeof icon.viewBox !== "string" ||
+		!Array.isArray(icon.shapes)
+	) {
+		return null;
+	}
+	const ns = "http://www.w3.org/2000/svg";
+	const svg = document.createElementNS(ns, "svg");
+	svg.setAttribute("viewBox", icon.viewBox);
+	svg.setAttribute("aria-hidden", "true");
+	svg.setAttribute("focusable", "false");
+	for (const shape of icon.shapes) {
+		if (!ICON_TAGS.includes(shape?.tag)) continue;
+		const node = document.createElementNS(ns, shape.tag);
+		for (const [attr, value] of Object.entries(shape.attrs ?? {})) {
+			if (/^(on|href|xlink)/i.test(attr)) continue;
+			node.setAttribute(attr, String(value));
+		}
+		svg.appendChild(node);
+	}
+	return svg.firstChild ? svg : null;
+}
+
+/**
+ * One badge next to the author's name: the icon when there is one (named `iconName`, which is `kind` unless given),
+ * otherwise a disc with a text glyph.
+ */
+function createBadge(kind, title, glyph, iconName = kind) {
+	const badge = document.createElement("span");
+	badge.title = title;
+	const icon = createBadgeIcon(iconName);
+	if (icon) {
+		badge.className = "yts-badge yts-badge-icon";
+		badge.appendChild(icon);
+	} else {
+		badge.className = `yts-badge yts-badge-${kind}`;
+		badge.dataset.glyph = glyph; // drawn by CSS so it can take the card's background colour
+	}
+	return badge;
+}
+
+/**
+ * Fills `el` with the author's name (handle, display name or both, depending on the option), followed by badges if
+ * enabled. With badges on, the channel owner's name sits in a grey pill, as it does on YouTube. `displayName` only
+ * exists when the background looked it up.
+ */
 function fillAuthorName(el, timeComment) {
 	el.textContent = "";
 	const handle = timeComment.authorName || "";
@@ -1006,38 +1278,29 @@ function fillAuthorName(el, timeComment) {
 			secondary = handle;
 	}
 
-	el.appendChild(document.createTextNode(main));
+	// The channel owner's name is not a badge after the name: YouTube puts the name itself inside a pill
+	let nameParent = el;
+	if (SHOW_BADGES && timeComment.creator) {
+		nameParent = document.createElement("span");
+		nameParent.className = "yts-name-pill";
+		nameParent.title = "Channel owner";
+		el.appendChild(nameParent);
+	}
+	nameParent.appendChild(document.createTextNode(main));
 	if (secondary) {
 		const handleEl = document.createElement("span");
-		handleEl.className = "__youtube-timestamps__handle";
+		handleEl.className = "yts-handle";
 		handleEl.textContent = " " + secondary;
-		el.appendChild(handleEl);
+		nameParent.appendChild(handleEl);
 	}
 
 	if (SHOW_BADGES) {
 		if (timeComment.verified) {
-			const badge = document.createElement("span");
-			badge.className =
-				"__youtube-timestamps__badge __youtube-timestamps__badge--verified";
-			badge.title = "Verified";
-			badge.dataset.glyph = "✓"; // drawn by CSS so it can take the card's background colour
-			el.appendChild(badge);
+			const icon = VERIFIED_BADGE_STYLE === "new" ? "verified-new" : "verified";
+			el.appendChild(createBadge("verified", "Verified", "✓", icon));
 		}
 		if (timeComment.artist) {
-			const badge = document.createElement("span");
-			badge.className =
-				"__youtube-timestamps__badge __youtube-timestamps__badge--artist";
-			badge.title = "Official Artist Channel";
-			badge.dataset.glyph = "♪";
-			el.appendChild(badge);
-		}
-		if (timeComment.creator) {
-			const badge = document.createElement("span");
-			badge.className =
-				"__youtube-timestamps__badge __youtube-timestamps__badge--creator";
-			badge.title = "Channel owner";
-			badge.textContent = "Creator";
-			el.appendChild(badge);
+			el.appendChild(createBadge("artist", "Official Artist Channel", "♪"));
 		}
 		// Membership badge: the channel's own badge image
 		if (
@@ -1045,7 +1308,7 @@ function fillAuthorName(el, timeComment) {
 			timeComment.memberBadgeUrl.startsWith("https://")
 		) {
 			const img = document.createElement("img");
-			img.className = "__youtube-timestamps__badge-member";
+			img.className = "yts-badge-member";
 			img.alt = timeComment.memberBadgeLabel || "Member";
 			img.title = timeComment.memberBadgeLabel || "Member";
 			img.draggable = false;
@@ -1056,7 +1319,7 @@ function fillAuthorName(el, timeComment) {
 	}
 }
 
-// "188K likes • 961 replies • 10 months ago", limited to what is enabled and available
+/** The stats line, like "188K likes • 961 replies • 10 months ago", limited to what is enabled and available. */
 function buildMetaText(timeComment) {
 	const parts = [];
 	if (SHOW_LIKES && timeComment.likes) {
@@ -1074,32 +1337,36 @@ function buildMetaText(timeComment) {
 	return parts.join(" • ");
 }
 
+/**
+ * Builds one overlay: avatar, author line, optional stats and the scrollable comment text. The wheel scrolls the text
+ * while it can scroll, and a middle click opens the comment on YouTube.
+ */
 function createOverlayElement(timeComment) {
 	const overlay = document.createElement("div");
-	overlay.className = "__youtube-timestamps__live-overlay";
+	overlay.className = "yts-live-overlay";
 
 	const avatar = document.createElement("img");
-	avatar.className = "__youtube-timestamps__live-overlay__avatar";
+	avatar.className = "yts-live-overlay-avatar";
 	avatar.alt = timeComment.authorName || "User";
 	avatar.src = timeComment.authorAvatar || "";
 
 	const content = document.createElement("div");
-	content.className = "__youtube-timestamps__live-overlay__content";
+	content.className = "yts-live-overlay-content";
 
 	const authorName = document.createElement("div");
-	authorName.className = "__youtube-timestamps__live-overlay__author";
+	authorName.className = "yts-live-overlay-author";
 	fillAuthorName(authorName, timeComment);
 
 	const metaText = buildMetaText(timeComment);
 	let meta = null;
 	if (metaText) {
 		meta = document.createElement("div");
-		meta.className = "__youtube-timestamps__live-overlay__meta";
+		meta.className = "yts-live-overlay-meta";
 		meta.textContent = metaText;
 	}
 
 	const commentText = document.createElement("div");
-	commentText.className = "__youtube-timestamps__live-overlay__text";
+	commentText.className = "yts-live-overlay-text";
 	commentText.appendChild(
 		formatCommentTextWithTimestampSpans(
 			timeComment.text || "",
@@ -1110,8 +1377,7 @@ function createOverlayElement(timeComment) {
 	);
 
 	const scrollShadow = document.createElement("div");
-	scrollShadow.className =
-		"__youtube-timestamps__live-overlay__text-scroll-shadow";
+	scrollShadow.className = "yts-live-overlay-text-scroll-shadow";
 	scrollShadow.style.opacity = "0";
 
 	const updateShadow = () => {
@@ -1169,6 +1435,10 @@ function createOverlayElement(timeComment) {
 	return overlay;
 }
 
+/**
+ * The element that holds the overlay slots, created on first use. A leftover one that YouTube's player rebuild moved
+ * out of the player is dropped first, because it would be invisible.
+ */
 function getOrCreateOverlayContainer() {
 	const player = getPlayer();
 
@@ -1183,7 +1453,7 @@ function getOrCreateOverlayContainer() {
 
 	if (!overlayContainer) {
 		const container = document.createElement("div");
-		container.classList.add("__youtube-timestamps__overlay-container");
+		container.classList.add("yts-overlay-container");
 		container.dataset.position = OVERLAY_POSITION;
 		container.dataset.width = OVERLAY_WIDTH_FIT ? "fit" : "uniform";
 		setOverlayVars(container);
@@ -1196,14 +1466,17 @@ function getOrCreateOverlayContainer() {
 	return overlayContainer;
 }
 
+/** Removes the overlay container and forgets every overlay. */
 function removeOverlayContainer() {
 	if (overlayContainer) {
 		overlayContainer.remove();
 		overlayContainer = null;
 	}
 	activeOverlays = [];
+	handledMoments.clear();
 }
 
+/** Resolves with the first element matching the selector as soon as it exists, and rejects after timeoutMs. */
 function waitForSelector(selector, timeoutMs = 5000) {
 	return new Promise((resolve, reject) => {
 		const el = document.querySelector(selector);
@@ -1228,6 +1501,13 @@ function waitForSelector(selector, timeoutMs = 5000) {
 	});
 }
 
+// ---- Dots on the progress bar and mouse handling ----
+// Placing the dots, working out which dot the cursor is on, and handling hover, wheel and middle-click.
+
+/**
+ * Draws the dots for a list of comments: waits until the video and its length are known, groups the comments by time
+ * and puts one dot per time on the bar. `token` is the load that asked for it; a stale one does nothing.
+ */
 function addTimeComments(comments, token = loadToken) {
 	if (token !== loadToken) return; // belongs to a video we have already left
 
@@ -1301,14 +1581,16 @@ function addTimeComments(comments, token = loadToken) {
 	);
 }
 
-// A dot is purely visual (pointer-events: none), so it can never get in the way of YouTube's
-// own progress bar. Hovering is worked out from the cursor position, see findEntryAt().
+/**
+ * A dot is purely visual (pointer-events: none), so it can never get in the way of YouTube's own progress bar.
+ * Hovering is worked out from the cursor position, see findEntryAt().
+ */
 function createTimestampDot(time, videoDuration, commentsAtTime) {
 	const dot = document.createElement("div");
-	dot.classList.add("__youtube-timestamps__dot");
+	dot.classList.add("yts-dot");
 
 	if (commentsAtTime.length > 1) {
-		dot.classList.add("__youtube-timestamps__dot--multiple");
+		dot.classList.add("yts-dot-multiple");
 	}
 
 	const fraction = time / videoDuration;
@@ -1318,21 +1600,25 @@ function createTimestampDot(time, videoDuration, commentsAtTime) {
 	return dot;
 }
 
-// The dot closest to the cursor, if the cursor is on (or just around) the progress bar.
+// How far below the thin bar (px) the cursor still counts as being on it. The sideways and above-the-bar reach are
+// settings (HOVER_RADIUS, HOVER_REACH_ABOVE). Shared by findEntryAt and isCursorNearDots.
+const HIT_BAND_BELOW_PX = 8;
+
+/** The dot closest to the cursor, if the cursor is on (or just around) the progress bar. */
 function findEntryAt(clientX, clientY) {
-	const dots = document.querySelector(".__youtube-timestamps__dots");
+	const dots = document.querySelector(".yts-dots");
 	if (!dots || dotEntries.length === 0) return null;
 
 	const rect = dots.getBoundingClientRect();
 	if (!(rect.width > 0)) return null;
 	if (
-		clientY < rect.top - HIT_BAND_ABOVE_PX ||
+		clientY < rect.top - HOVER_REACH_ABOVE ||
 		clientY > rect.bottom + HIT_BAND_BELOW_PX
 	)
 		return null;
 
 	let best = null;
-	let bestDistance = HIT_RADIUS_PX;
+	let bestDistance = HOVER_RADIUS;
 	for (const entry of dotEntries) {
 		const distance = Math.abs(
 			clientX - (rect.left + entry.fraction * rect.width),
@@ -1345,6 +1631,7 @@ function findEntryAt(clientX, clientY) {
 	return best;
 }
 
+/** Moves the hover to a dot, or to none: highlights it and shows its comment in the preview. */
 function setHoveredEntry(entry) {
 	if (entry === hoveredEntry) return;
 	if (!entry) {
@@ -1352,10 +1639,10 @@ function setHoveredEntry(entry) {
 		return;
 	}
 
-	hoveredEntry?.el.classList.remove("__youtube-timestamps__dot--hover");
+	hoveredEntry?.el.classList.remove("yts-dot-hover");
 	hoveredEntry = entry;
 	hoveredDot = entry.el;
-	entry.el.classList.add("__youtube-timestamps__dot--hover");
+	entry.el.classList.add("yts-dot-hover");
 	showPreview(
 		entry.commentsAtTime[entry.index],
 		entry.commentsAtTime.length,
@@ -1363,31 +1650,33 @@ function setHoveredEntry(entry) {
 	);
 }
 
-// Is the cursor on (or just around) the progress bar? Same zone as the hover detection below.
+/** Is the cursor on (or just around) the progress bar? Same zone as the hover detection in findEntryAt(). */
 function isCursorNearDots(dots, clientX, clientY) {
 	if (!dots) return false;
 	const rect = dots.getBoundingClientRect();
 	if (!(rect.width > 0)) return false;
 	return (
-		clientX >= rect.left - HIT_RADIUS_PX &&
-		clientX <= rect.right + HIT_RADIUS_PX &&
-		clientY >= rect.top - HIT_BAND_ABOVE_PX &&
+		clientX >= rect.left - HOVER_RADIUS &&
+		clientX <= rect.right + HOVER_RADIUS &&
+		clientY >= rect.top - HOVER_REACH_ABOVE &&
 		clientY <= rect.bottom + HIT_BAND_BELOW_PX
 	);
 }
 
-// While the cursor is on the bar every dot grows and turns pure white (the CSS does the rest)
+/** While the cursor is on the bar every dot grows and turns pure white (the CSS does the rest). */
 function setDotsNear(near) {
-	document
-		.querySelector(".__youtube-timestamps__dots")
-		?.classList.toggle("__youtube-timestamps__dots--near", near);
+	document.querySelector(".yts-dots")?.classList.toggle("yts-dots-near", near);
 }
 
+/**
+ * Mouse moved over the player: grows the dots when the cursor is on the bar and hovers the dot under it. The dots
+ * never receive mouse events themselves.
+ */
 function onPlayerMouseMove(event) {
 	if (!commentsReady || !getVideoId()) return;
 	setDotsNear(
 		isCursorNearDots(
-			document.querySelector(".__youtube-timestamps__dots"),
+			document.querySelector(".yts-dots"),
 			event.clientX,
 			event.clientY,
 		),
@@ -1397,11 +1686,11 @@ function onPlayerMouseMove(event) {
 	setHoveredEntry(entry);
 }
 
-// Debug only: when the cursor is on the progress bar but no dot is hit, say where everything is
+/** Debug only: when the cursor is on the progress bar but no dot is hit, logs where everything is. */
 function logHoverMiss(event) {
 	const now = Date.now();
 	if (now - lastHoverLog < 1500) return;
-	const dots = document.querySelector(".__youtube-timestamps__dots");
+	const dots = document.querySelector(".yts-dots");
 	const rect = dots?.getBoundingClientRect();
 	if (!rect || Math.abs(event.clientY - (rect.top + rect.height / 2)) > 40)
 		return;
@@ -1419,11 +1708,13 @@ function logHoverMiss(event) {
 	);
 }
 
+/** The cursor left the player: dots back to normal and the preview hidden. */
 function onPlayerMouseLeave() {
 	setDotsNear(false);
 	setHoveredEntry(null);
 }
 
+/** A middle click on a hovered dot opens its comment on YouTube in a new tab. */
 function onPlayerAuxClick(event) {
 	if (event.button !== 1 || !hoveredEntry) return;
 	event.preventDefault();
@@ -1431,6 +1722,7 @@ function onPlayerAuxClick(event) {
 	openCommentInNewTab(hoveredEntry.commentsAtTime[hoveredEntry.index]);
 }
 
+// Wheel movements over a hovered dot are added up and handled once per frame.
 const throttledWheel = withWheelThrottle((deltaY) => {
 	const entry = hoveredEntry;
 	if (!entry) return;
@@ -1444,11 +1736,16 @@ const throttledWheel = withWheelThrottle((deltaY) => {
 	);
 });
 
+/** The wheel over a hovered dot scrolls or switches its comment instead of the page. */
 function onPlayerWheel(event) {
 	if (!hoveredEntry) return;
 	throttledWheel(event);
 }
 
+/**
+ * Adds our mouse listeners to a player, once per player. They sit on the player (in the capture phase) because the
+ * dots themselves ignore the mouse.
+ */
 function hookPlayer(player) {
 	if (!player || hookedPlayers.has(player)) return;
 	hookedPlayers.add(player);
@@ -1462,17 +1759,19 @@ function hookPlayer(player) {
 	log("hooked player mouse handling");
 }
 
+/**
+ * Wheel over a hovered dot: scrolls the preview's text while it can scroll, otherwise switches to the previous or
+ * next comment at that time once the wheel has moved far enough. Shows the preview first if it was hidden.
+ */
 function handleWheelNavigation(
 	deltaY,
 	commentsAtTime,
 	currentIndex,
 	updateIndex,
 ) {
-	const SWITCH_THRESHOLD = WHEEL_SWITCH_THRESHOLD;
+	const SWITCH_THRESHOLD = 100; // wheel distance needed to switch to the next comment
 	const preview = getOrCreatePreview();
-	const textElement = preview.querySelector(
-		".__youtube-timestamps__preview__text",
-	);
+	const textElement = preview.querySelector(".yts-preview-text");
 
 	if (!preview || preview.style.display === "none") {
 		showPreview(
@@ -1486,17 +1785,16 @@ function handleWheelNavigation(
 	const switchTo = (newIndex) => {
 		updateIndex(newIndex);
 		showPreview(commentsAtTime[newIndex], commentsAtTime.length, newIndex);
-		const newText = document.querySelector(
-			".__youtube-timestamps__preview__text",
-		);
+		const newText = document.querySelector(".yts-preview-text");
 		if (newText) newText.scrollTop = 0;
 	};
 
 	if (textElement && textElement.scrollHeight > textElement.clientHeight) {
-		const atTop = textElement.scrollTop <= SCROLL_TOLERANCE;
+		const slack = 1; // px of rounding slack when testing for the ends
+		const atTop = textElement.scrollTop <= slack;
 		const atBottom =
 			textElement.scrollTop + textElement.clientHeight >=
-			textElement.scrollHeight - SCROLL_TOLERANCE;
+			textElement.scrollHeight - slack;
 
 		if ((deltaY > 0 && !atBottom) || (deltaY < 0 && !atTop)) {
 			textElement.scrollBy({ top: deltaY, left: 0, behavior: "auto" });
@@ -1522,9 +1820,13 @@ function handleWheelNavigation(
 	}
 }
 
+/**
+ * Returns a function that opens a comment on YouTube in a new tab and ignores repeat calls within 400 ms, so one
+ * click opens one tab.
+ */
 function createDebouncedCommentOpener() {
 	let lastOpenedAt = 0;
-	const DEBOUNCE_MS = WHEEL_DEBOUNCE_MS;
+	const DEBOUNCE_MS = 400;
 
 	return (comment) => {
 		const now = Date.now();
@@ -1542,27 +1844,33 @@ function createDebouncedCommentOpener() {
 	};
 }
 
-// Our dots layer is a child of the controls container, next to the progress bar rather than
-// inside it: YouTube empties and rebuilds the progress bar's own children at will.
+/**
+ * Our dots layer is a child of the controls container, next to the progress bar rather than inside it: YouTube
+ * empties and rebuilds the progress bar's own children at will.
+ */
 function getDotsMountPoint(player) {
 	return player?.querySelector(".ytp-chrome-bottom") || player || null;
 }
 
+/** The dots layer, created on first use in the mount point. */
 function getOrCreateDots() {
 	const mount = getDotsMountPoint(getPlayer());
 	if (!mount) return null;
 
-	let dots = mount.querySelector(":scope > .__youtube-timestamps__dots");
+	let dots = mount.querySelector(":scope > .yts-dots");
 	if (!dots) {
 		dots = document.createElement("div");
-		dots.classList.add("__youtube-timestamps__dots");
+		dots.classList.add("yts-dots");
 		mount.insertAdjacentElement("afterbegin", dots);
 		log("mounted dots layer in", mount.className || mount.tagName);
 	}
 	return dots;
 }
 
-// Sizes the layer to sit exactly on YouTube's progress bar, whatever the player layout is.
+/**
+ * Sizes the layer to sit exactly on YouTube's progress bar, whatever the player layout is. Does nothing when the
+ * position has not changed.
+ */
 function layoutDots(dots) {
 	const progressBar = getProgressBar();
 	const parent = dots.parentElement;
@@ -1592,17 +1900,17 @@ function layoutDots(dots) {
 	dots.style.height = height + "px";
 }
 
+/** Removes the dots layer, forgets the dots and hides the preview. */
 function removeDots() {
-	document
-		.querySelectorAll(".__youtube-timestamps__dots")
-		.forEach((dots) => dots.remove());
+	document.querySelectorAll(".yts-dots").forEach((dots) => dots.remove());
 	dotEntries = [];
 	hidePreview();
 }
 
-// Once the miniplayer has been used the player can contain more than one .ytp-progress-bar
-// (the miniplayer's comes first and is hidden again on the watch page). Measuring that one
-// puts the dots layer in the wrong place, so prefer the visible one inside the main controls.
+/**
+ * After miniplayer use the player can hold several .ytp-progress-bar (the miniplayer's comes first, hidden); prefer
+ * the visible one in the main controls, or the dots land in the wrong place.
+ */
 function getProgressBar(player = getPlayer()) {
 	if (!player) return null;
 	const all = [...player.querySelectorAll(".ytp-progress-bar")];
@@ -1617,6 +1925,7 @@ function getProgressBar(player = getPlayer()) {
 	);
 }
 
+/** Whether an element is shown: it has a box and is not visibility: hidden. */
 function isElementVisible(el) {
 	return (
 		!!el &&
@@ -1625,8 +1934,13 @@ function isElementVisible(el) {
 	);
 }
 
-// YouTube's own hover tooltip (time + thumbnail), but only while it is actually on screen.
-// The preview does not depend on it: it is used as an anchor so the preview can sit above it.
+// ---- Hover preview card ----
+// The card shown above a hovered dot: where it goes, how big it is and what it contains.
+
+/**
+ * YouTube's own hover tooltip (time and thumbnail), but only while it is actually on screen. The preview does not
+ * depend on it: it is used as an anchor so the preview can sit above it.
+ */
 function getTooltip() {
 	const player = getPlayer();
 	if (!player) return null;
@@ -1636,21 +1950,45 @@ function getTooltip() {
 	return null;
 }
 
+// The width of YouTube's tooltip as a fraction of the progress bar's width, remembered while the tooltip is showing.
+// YouTube hides the tooltip at times while the preview is still up (for example with the cursor just above the bar);
+// the card then keeps its size instead of jumping to a different width, and still follows resizes and fullscreen.
+let tooltipWidthRatio = null;
+
+/**
+ * The width the preview should have: the width chosen in the options (never wider than the progress bar), else the
+ * width of YouTube's tooltip while it is showing, else the width it had last time (scaled to the current progress
+ * bar), else 320 px when it has never been seen.
+ */
 function getTooltipBgWidth() {
-	const tooltip = getTooltip();
-	const tooltipBg = tooltip?.querySelector(".ytp-tooltip-bg");
-	if (tooltipBg) {
-		const rect = tooltipBg.getBoundingClientRect();
-		if (rect?.width > 0) return rect.width;
+	const barWidth = getProgressBar()?.getBoundingClientRect().width;
+	if (PREVIEW_WIDTH) {
+		return Math.min(PREVIEW_WIDTH, barWidth > 0 ? barWidth : Infinity);
 	}
 
-	const progressBar = getProgressBar();
-	const rect = progressBar?.getBoundingClientRect();
-	return rect?.width > 0 ? rect.width * 0.9 : PREVIEW_DEFAULT_WIDTH;
+	const tooltipBg = getTooltip()?.querySelector(".ytp-tooltip-bg");
+	if (tooltipBg) {
+		const rect = tooltipBg.getBoundingClientRect();
+		if (rect?.width > 0) {
+			if (barWidth > 0) tooltipWidthRatio = rect.width / barWidth;
+			return rect.width;
+		}
+	}
+
+	if (tooltipWidthRatio && barWidth > 0) return tooltipWidthRatio * barWidth;
+	return 320; // the tooltip has not been seen yet
 }
 
+/**
+ * Sets the preview's width: a width chosen in the options as it is, otherwise the measured width plus a few pixels,
+ * kept within any CSS min and max width (the card has none today).
+ */
 function applyPreviewWidth(preview, measuredWidth) {
-	let w = measuredWidth + PREVIEW_WIDTH_PADDING;
+	if (PREVIEW_WIDTH) {
+		preview.style.width = Math.round(measuredWidth) + "px";
+		return;
+	}
+	let w = measuredWidth + 5;
 
 	const computed = window.getComputedStyle(preview);
 	const minW = parseFloat(computed.minWidth) || 0;
@@ -1662,6 +2000,10 @@ function applyPreviewWidth(preview, measuredWidth) {
 	preview.style.width = Math.round(w) + "px";
 }
 
+/**
+ * Shows the preview card for one comment, with "N of M comments" when several share the time, sizes it and starts
+ * keeping it in place.
+ */
 function showPreview(timeComment, totalComments = 1, currentIndex = 0) {
 	if (!getPlayer()) return;
 
@@ -1669,23 +2011,16 @@ function showPreview(timeComment, totalComments = 1, currentIndex = 0) {
 	preview.style.display = "";
 	preview.style.transform = "translateY(0) scale(1)";
 
-	preview.querySelector(".__youtube-timestamps__preview__avatar").src =
+	preview.querySelector(".yts-preview-avatar").src =
 		timeComment.authorAvatar || "";
-	fillAuthorName(
-		preview.querySelector(".__youtube-timestamps__preview__name"),
-		timeComment,
-	);
+	fillAuthorName(preview.querySelector(".yts-preview-name"), timeComment);
 
-	const metaNode = preview.querySelector(
-		".__youtube-timestamps__preview__meta",
-	);
+	const metaNode = preview.querySelector(".yts-preview-meta");
 	const metaText = buildMetaText(timeComment);
 	metaNode.textContent = metaText;
 	metaNode.style.display = metaText ? "" : "none";
 
-	const textNode = preview.querySelector(
-		".__youtube-timestamps__preview__text",
-	);
+	const textNode = preview.querySelector(".yts-preview-text");
 	textNode.innerHTML = "";
 
 	const rawText = timeComment.text || "";
@@ -1711,9 +2046,7 @@ function showPreview(timeComment, totalComments = 1, currentIndex = 0) {
 		highlightTextFragment(safeText, safeFragment, styles, emojis),
 	);
 
-	const navIndicator = preview.querySelector(
-		".__youtube-timestamps__preview__nav",
-	);
+	const navIndicator = preview.querySelector(".yts-preview-nav");
 	if (totalComments > 1) {
 		navIndicator.textContent = `${currentIndex + 1} of ${totalComments} comments`;
 		navIndicator.style.display = "block";
@@ -1724,26 +2057,51 @@ function showPreview(timeComment, totalComments = 1, currentIndex = 0) {
 	const measured = getTooltipBgWidth();
 	applyPreviewWidth(preview, measured);
 
-	// The card is a flex column (see CSS): header and button keep their size, the text area takes
-	// what is left and scrolls. Only the cap needs setting. It grows by however much taller the header
-	// got from the stats line (the avatar already makes the header 24px), so the text area is exactly
-	// as tall with stats as without.
-	const headerNode = preview.querySelector(
-		".__youtube-timestamps__preview__author",
-	);
-	const statsExtra = Math.max(0, headerNode.offsetHeight - PREVIEW_AVATAR_SIZE);
+	// The card is a flex column (see CSS): header and button keep their size and the text area scrolls. Only the cap
+	// (PREVIEW_MAX_HEIGHT) is set, grown by the extra header height from the stats line, so the text area is the same
+	// with or without stats.
+	const headerNode = preview.querySelector(".yts-preview-author");
+	const avatarSize = 24; // the avatar's CSS width/height; the header is this tall without stats
+	const statsExtra = Math.max(0, headerNode.offsetHeight - avatarSize);
 	preview.style.height = "";
-	preview.style.minHeight = PREVIEW_MIN_HEIGHT + "px";
-	preview.style.maxHeight =
-		PREVIEW_MAX_HEIGHT + PREVIEW_MARGINS_TOTAL + statsExtra + "px";
+	preview.style.minHeight = "40px"; // so a one-word comment does not collapse the card
+	preview.style.maxHeight = PREVIEW_MAX_HEIGHT + statsExtra + "px";
 
 	preview.dataset.measuredWidth = String(Math.round(measured));
 	layoutPreview(preview);
 	startPreviewLayoutLoop();
 }
 
-// Places the preview above the hovered dot, clamped to the progress bar, and above YouTube's
-// thumbnail tooltip when that is showing. Everything is measured from the live DOM each time.
+/**
+ * Where the preview goes relative to YouTube's thumbnail tooltip (`anchor`, or a point at the hovered dot while the
+ * tooltip is hidden). A chosen side, right or left, is used if the card fits there inside the progress bar. If not,
+ * PREVIEW_FALLBACK decides: the opposite side if that fits, otherwise above. Returns { side, x }, where x is the
+ * card's left edge for "right" and "left" and null for "above".
+ */
+function placePreviewBeside(anchor, width, barRect) {
+	const gap = 10; // px between the card and the tooltip
+	const spots = {
+		right: anchor.right + gap,
+		left: anchor.left - gap - width,
+	};
+	const fits = {
+		right: spots.right + width <= barRect.right,
+		left: spots.left >= barRect.left,
+	};
+	let side = PREVIEW_PLACEMENT;
+	if (side !== "above" && !fits[side]) {
+		const opposite = side === "right" ? "left" : "right";
+		side =
+			PREVIEW_FALLBACK === "opposite" && fits[opposite] ? opposite : "above";
+	}
+	return { side, x: spots[side] ?? null };
+}
+
+/**
+ * Places the preview next to YouTube's thumbnail tooltip as the placement setting says. Above is centred on the
+ * hovered dot and clamped to the progress bar; right and left sit beside the tooltip, level with its bottom edge.
+ * Everything is measured from the live DOM each time.
+ */
 function layoutPreview(preview) {
 	const player = getPlayer();
 	const progressBar = getProgressBar(player);
@@ -1771,28 +2129,41 @@ function layoutPreview(preview) {
 	} else {
 		centerX = barRect.left + barRect.width / 2;
 	}
+	const dotCenterX = centerX; // before the card is kept inside the progress bar
 	centerX = Math.min(
 		Math.max(centerX, barRect.left + half),
 		barRect.right - half,
 	);
 
-	const anchorTop =
-		tooltipRect && tooltipRect.height > 0 ? tooltipRect.top : barRect.top;
+	const hasTooltip = tooltipRect && tooltipRect.height > 0;
+	const anchorTop = hasTooltip ? tooltipRect.top : barRect.top;
 
-	preview.style.left =
-		Math.round(centerX - half - playerRect.left - PREVIEW_BORDER_SIZE) + "px";
+	// Beside the tooltip (or beside the dot while the tooltip is hidden), when that side has room
+	const anchor = hasTooltip
+		? tooltipRect
+		: { left: dotCenterX, right: dotCenterX, bottom: barRect.top - 12 };
+	const beside = placePreviewBeside(anchor, width, barRect);
+	if (beside.side !== "above") {
+		// 2 = the card's border
+		preview.style.left = Math.round(beside.x - playerRect.left - 2) + "px";
+		preview.style.bottom = Math.round(playerRect.bottom - anchor.bottom) + "px";
+		return;
+	}
+
+	// 2 = the card's border
+	preview.style.left = Math.round(centerX - half - playerRect.left - 2) + "px";
 	preview.style.bottom =
 		Math.round(
-			playerRect.bottom - anchorTop + PREVIEW_MARGIN + PREVIEW_TOOLTIP_MARGIN,
+			playerRect.bottom - anchorTop + 10 + 12, // gap above YouTube's tooltip: card margin + tooltip margin
 		) + "px";
 }
 
-// Keeps the preview in place while it is visible (mouse moves, thumbnail loads, resize, fullscreen).
+/** Keeps the preview in place while it is visible (mouse moves, thumbnail loads, resize, fullscreen). */
 function startPreviewLayoutLoop() {
 	if (previewRaf) return;
 	const tick = () => {
 		previewRaf = 0;
-		const preview = document.querySelector(".__youtube-timestamps__preview");
+		const preview = document.querySelector(".yts-preview");
 		if (!preview || preview.style.display === "none" || !preview.isConnected)
 			return;
 
@@ -1807,27 +2178,25 @@ function startPreviewLayoutLoop() {
 	previewRaf = requestAnimationFrame(tick);
 }
 
-// The preview lives in our own layer inside the player, not inside YouTube's tooltip.
+/**
+ * The preview card, created on first use. It lives in our own layer inside the player, not inside YouTube's tooltip.
+ */
 function getOrCreatePreview() {
 	const player = getPlayer();
 	if (!player) return document.createElement("div");
 
-	document
-		.querySelectorAll(".__youtube-timestamps__preview-host")
-		.forEach((host) => {
-			if (host.parentElement !== player) host.remove();
-		});
+	document.querySelectorAll(".yts-preview-host").forEach((host) => {
+		if (host.parentElement !== player) host.remove();
+	});
 
-	let host = player.querySelector(
-		":scope > .__youtube-timestamps__preview-host",
-	);
+	let host = player.querySelector(":scope > .yts-preview-host");
 	if (!host) {
 		host = document.createElement("div");
-		host.classList.add("__youtube-timestamps__preview-host");
+		host.classList.add("yts-preview-host");
 		player.appendChild(host);
 	}
 
-	let preview = host.querySelector(".__youtube-timestamps__preview");
+	let preview = host.querySelector(".yts-preview");
 	if (!preview) {
 		preview = createPreviewElement();
 		host.appendChild(preview);
@@ -1835,38 +2204,42 @@ function getOrCreatePreview() {
 	return preview;
 }
 
+/**
+ * Builds the empty preview card: the author line (avatar, name, stats), the text area and the "N of M comments" line.
+ * The wheel scrolls the text when it can.
+ */
 function createPreviewElement() {
 	const preview = document.createElement("div");
-	preview.classList.add("__youtube-timestamps__preview");
+	preview.classList.add("yts-preview");
 
 	const authorElement = document.createElement("div");
-	authorElement.classList.add("__youtube-timestamps__preview__author");
+	authorElement.classList.add("yts-preview-author");
 	preview.appendChild(authorElement);
 
 	const avatarElement = document.createElement("img");
-	avatarElement.classList.add("__youtube-timestamps__preview__avatar");
+	avatarElement.classList.add("yts-preview-avatar");
 	authorElement.appendChild(avatarElement);
 
 	// Name and the gray stats line form one column, so the avatar centres against both of them
 	const whoElement = document.createElement("div");
-	whoElement.classList.add("__youtube-timestamps__preview__who");
+	whoElement.classList.add("yts-preview-who");
 	authorElement.appendChild(whoElement);
 
 	const nameElement = document.createElement("span");
-	nameElement.classList.add("__youtube-timestamps__preview__name");
+	nameElement.classList.add("yts-preview-name");
 	whoElement.appendChild(nameElement);
 
 	const metaElement = document.createElement("div");
-	metaElement.classList.add("__youtube-timestamps__preview__meta");
+	metaElement.classList.add("yts-preview-meta");
 	metaElement.style.display = "none";
 	whoElement.appendChild(metaElement);
 
 	const textElement = document.createElement("div");
-	textElement.classList.add("__youtube-timestamps__preview__text");
+	textElement.classList.add("yts-preview-text");
 	preview.appendChild(textElement);
 
 	const navElement = document.createElement("div");
-	navElement.classList.add("__youtube-timestamps__preview__nav");
+	navElement.classList.add("yts-preview-nav");
 	navElement.style.display = "none";
 	preview.appendChild(navElement);
 
@@ -1884,6 +2257,10 @@ function createPreviewElement() {
 	return preview;
 }
 
+/**
+ * The preview's comment text as a styled fragment: the hovered timestamp is highlighted and any other real timestamp
+ * is coloured. Unlike in overlays they do not seek.
+ */
 function highlightTextFragment(text, fragment, styles, emojis) {
 	const safeText = String(text);
 	const safeFragment = String(fragment);
@@ -1897,9 +2274,7 @@ function highlightTextFragment(text, fragment, styles, emojis) {
 
 			const span = document.createElement("span");
 			span.classList.add(
-				isActive
-					? "__youtube-timestamps__preview__text-stamp"
-					: "__youtube-timestamps__preview__text-link",
+				isActive ? "yts-preview-text-stamp" : "yts-preview-text-link",
 			);
 			return span;
 		},
@@ -1907,17 +2282,23 @@ function highlightTextFragment(text, fragment, styles, emojis) {
 	);
 }
 
+/** Hides the preview and clears the hover. */
 function hidePreview() {
-	hoveredEntry?.el.classList.remove("__youtube-timestamps__dot--hover");
+	hoveredEntry?.el.classList.remove("yts-dot-hover");
 	hoveredEntry = null;
 	hoveredDot = null;
-	document
-		.querySelectorAll(".__youtube-timestamps__preview")
-		.forEach((preview) => {
-			preview.style.display = "none";
-		});
+	document.querySelectorAll(".yts-preview").forEach((preview) => {
+		preview.style.display = "none";
+	});
 }
 
+// ---- Small helpers ----
+// Wheel throttling and URL parsing.
+
+/**
+ * Wraps a wheel handler so the page does not scroll, the movements are added up, and the handler runs once per frame
+ * with the total.
+ */
 function withWheelThrottle(callback) {
 	let deltaYAcc = 0;
 	let afRequested = false;
@@ -1938,6 +2319,7 @@ function withWheelThrottle(callback) {
 	};
 }
 
+/** The query parameters of a URL as an object (values are not decoded). */
 function parseParams(href) {
 	const paramString = href.split("#")[0].split("?")[1];
 	const params = {};
@@ -1950,6 +2332,9 @@ function parseParams(href) {
 	}
 	return params;
 }
+
+// ---- Start-up ----
+// Listeners that keep the add-on in step with YouTube's page, and the first sync().
 
 // Navigation events only *nudge* sync(); the timer below is the safety net for when YouTube
 // changes the page without firing them (or fires them in an unexpected order).
@@ -1988,6 +2373,6 @@ document.addEventListener("fullscreenchange", scheduleReattach);
 
 setInterval(() => {
 	if (!document.hidden) sync();
-}, WATCHDOG_INTERVAL_MS);
+}, 500); // re-check the page twice a second
 
 sync();

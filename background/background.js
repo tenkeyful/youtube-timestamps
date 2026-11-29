@@ -1,7 +1,22 @@
+/**
+ * @fileoverview Background script: answers the page's requests for a video's timestamp comments. It runs one scan job
+ * per video (with youtubei.js or dataapi.js), saves finished scans (cache.js), and pushes fuller results to the tab
+ * while a scan is still running.
+ * Runs in: the background page (a module). Used by: content/content.js, which sends fetchTimeComments,
+ * releaseTimeComments and keepAlive, and receives timeCommentsUpdate.
+ * Sections: messages from the page, fetch jobs, progressive updates, from comments to entries, author display names.
+ * Keep in sync: the defaults used here when a setting is missing (limit, order, replies, saved-scan lifetime) are
+ * also written out as DEFAULTS in options/options.js.
+ */
+
 import * as youtubei from "./youtubei.js";
 import * as dataapi from "./dataapi.js";
 import * as cache from "./cache.js";
 import { getTimestampContexts } from "./timestamps.js";
+
+// ---- Messages from the page ----
+// Requests from content/content.js: fetchTimeComments starts or joins a scan, releaseTimeComments says the tab left
+// the video, keepAlive says the tab still waits for a running scan.
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 	if (request.type === "fetchTimeComments") {
@@ -18,9 +33,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 		releaseJob(request.videoId, sender.tab?.id);
 	}
 	if (request.type === "keepAlive") {
-		// The page sends this while a scan is unfinished. Receiving a message is what stops Firefox
-		// from suspending an idle background page mid-scan (CommenTime does the same with a port),
-		// and the answer lets the page notice a scan that was lost or finished without it hearing.
+		// Keeps Firefox from suspending this page mid-scan; the answer tells the page if the scan was lost.
 		const job = jobs.get(request.videoId);
 		if (job) attachTab(job, sender.tab?.id);
 		sendResponse({ alive: !!job, done: !!job?.done });
@@ -34,12 +47,10 @@ const DISPLAY_NAME_TTL_MS = 24 * 60 * 60 * 1000;
 const DISPLAY_NAME_FAILURE_TTL_MS = 5 * 60 * 1000;
 const displayNameCache = new Map(); // channelId -> { name | null, at }
 
-// ---- Fetch jobs -------------------------------------------------------------------------------
-// A scan can take minutes (or far longer with "no limit"), so it runs as a job that outlives the
-// request that started it. The page gets an answer after at most timing.firstResponseMs with whatever
-// has been found so far; the job keeps going and pushes fuller snapshots to the tab as it goes.
-// A finished job is kept for a while, so reopening a video costs no new requests (and, with the
-// Data API, no new quota).
+// ---- Fetch jobs ----
+// A scan runs as a job that outlives the request: the page gets a first answer within timing.firstResponseMs, then
+// fuller snapshots are pushed. Finished jobs are kept for a while so going back to a video is instant.
+
 export const timing = {
 	firstResponseMs: 15000,
 	pushBaseIntervalMs: 3000,
@@ -56,6 +67,10 @@ const DEFAULT_SEARCH_BUDGET = 500;
 
 const jobs = new Map(); // videoId -> job
 
+/**
+ * Reads the scan settings from storage and fills in the default for any that is missing or invalid. Keep in sync: the
+ * defaults here must match DEFAULTS in options/options.js.
+ */
 async function loadFetchSettings() {
 	const sync = await browser.storage.sync.get([
 		"maxResults",
@@ -68,7 +83,7 @@ async function loadFetchSettings() {
 		"cacheTtl",
 	]);
 	const local = await browser.storage.local.get(["dataApiKey"]);
-	// maxResults was never given a default before, so an unset value used to fetch nothing
+	// An unset or invalid limit means the default: it must never mean "fetch nothing"
 	const limit =
 		sync.unlimitedScan === true
 			? Infinity
@@ -100,9 +115,10 @@ async function loadFetchSettings() {
 	};
 }
 
-// What a scan's result depends on. The API key is only part of it as a fingerprint, because this is
-// also written to the persistent cache. The cache lifetime is not part of it: changing that must not
-// throw saved scans away.
+/**
+ * What a scan's result depends on, as one string (the API key only as a fingerprint). The cache lifetime is left out
+ * on purpose: changing it should not throw away saved scans.
+ */
 function settingsSignature(settings) {
 	return [
 		settings.backend,
@@ -115,6 +131,12 @@ function settingsSignature(settings) {
 	].join("|");
 }
 
+/**
+ * Answers the page's request for a video's comments by reusing a running or finished job, else a saved scan, else
+ * starting a new scan. It replies when the scan ends or after timing.firstResponseMs, whichever comes first, with {
+ * comments, done }; the rest follows as pushes. Returns null when the scan failed with nothing found, so the page
+ * tries again later.
+ */
 async function fetchTimeComments(videoId, tabId) {
 	const settings = await loadFetchSettings();
 	const signature = settingsSignature(settings);
@@ -148,6 +170,10 @@ async function fetchTimeComments(videoId, tabId) {
 	return { comments: await snapshot(job), done: job.done };
 }
 
+/**
+ * Whether an existing job can answer this request: made with the same settings, not stopped, not a total failure,
+ * and, if finished, not older than timing.finishedJobTtlMs.
+ */
 function jobIsUsable(job, settings) {
 	if (job.signature !== settingsSignature(settings)) return false;
 	if (job.aborted) return false;
@@ -155,8 +181,11 @@ function jobIsUsable(job, settings) {
 	return !job.done || Date.now() - job.finishedAt < timing.finishedJobTtlMs;
 }
 
+/**
+ * Creates and registers an empty job for a video, first forgetting the oldest finished jobs so a long session does
+ * not pile up memory.
+ */
 function makeJob(videoId, settings) {
-	// Forget the oldest finished jobs so a long session does not pile up memory
 	while (jobs.size >= MAX_JOBS) {
 		const oldest =
 			[...jobs.values()].find((j) => j.done) || jobs.values().next().value;
@@ -199,13 +228,14 @@ function makeJob(videoId, settings) {
 	return job;
 }
 
+/** Creates a job and starts scanning in the background. job.finished is a promise that never rejects. */
 function startJob(videoId, settings) {
 	const job = makeJob(videoId, settings);
 	job.finished = runJob(job); // never rejects
 	return job;
 }
 
-// Rebuilds a finished job from a saved record: the page gets its answer at once, nothing is fetched
+/** Rebuilds a finished job from a saved record: the page gets its answer at once and nothing is fetched. */
 function jobFromCache(videoId, settings, record) {
 	const job = makeJob(videoId, settings);
 	for (const comment of record.comments) {
@@ -237,14 +267,19 @@ function jobFromCache(videoId, settings, record) {
 	return job;
 }
 
+/**
+ * How many quota units one scan may spend: the user's budget, else a modest default for the experimental timestamp
+ * search, else no cap.
+ */
 function unitBudgetFor(settings) {
 	if (settings.quotaBudget) return settings.quotaBudget;
 	return settings.searchMode ? DEFAULT_SEARCH_BUDGET : undefined;
 }
 
-// One scan with one backend. "Both orders" reads half of the limit from Top and then half from
-// Newest, sharing the unit budget the same way; with no limit there is nothing to split, so it is
-// just a normal scan.
+/**
+ * One scan with one backend. "Both orders" splits the limit and the unit budget between Top and Newest, and only
+ * fetches Newest when the Top half ran into its limit.
+ */
 async function scan(job, backend, onBatch) {
 	const s = job.settings;
 	const run = (extra) =>
@@ -299,6 +334,10 @@ async function scan(job, backend, onBatch) {
 	};
 }
 
+/**
+ * Runs a job's whole scan: feeds each batch of comments into the job, falls back to Innertube when the Data API key
+ * is bad or the quota is gone before anything was read, then records how it ended. Never throws.
+ */
 async function runJob(job) {
 	const stopKeepAlive = keepAlive();
 	const onBatch = (batch) => {
@@ -357,9 +396,7 @@ async function runJob(job) {
 	}
 }
 
-// Saves a scan that ended the way the user asked (done, at the end, the limit or the budget). An
-// interrupted scan or one with any error, even only some reply threads, would be served as if it were
-// complete, so those are not saved. Not awaited: the page must not wait for storage.
+/** Saves a scan that ended normally; interrupted or partly failed scans are not saved. Not awaited. */
 function saveToCache(job) {
 	const ttl = job.settings.cacheTtlMs;
 	if (!(ttl > 0) || job.fromCache) return;
@@ -387,6 +424,7 @@ function saveToCache(job) {
 		.catch(() => {});
 }
 
+/** Stops a job's scan and forgets it. */
 function discardJob(job) {
 	job.aborted = true;
 	job.controller.abort();
@@ -395,12 +433,14 @@ function discardJob(job) {
 	if (jobs.get(job.videoId) === job) jobs.delete(job.videoId);
 }
 
+/** Remembers that a tab is watching this job, and cancels the countdown that would stop it. */
 function attachTab(job, tabId) {
 	if (typeof tabId === "number") job.tabs.add(tabId);
 	clearTimeout(job.orphanTimer);
 	job.orphanTimer = null;
 }
 
+/** A tab no longer needs this video's job; stops it if that was the last one watching. */
 function releaseJob(videoId, tabId) {
 	const job = jobs.get(videoId);
 	if (!job) return;
@@ -408,8 +448,10 @@ function releaseJob(videoId, tabId) {
 	maybeOrphan(job);
 }
 
-// Nobody is looking at this video: let a running scan go on briefly (people bounce between videos
-// and back), then stop it rather than keep spending requests or quota on it.
+/**
+ * Nobody is looking at this video: lets a running scan go on briefly (people bounce between videos and back), then
+ * stops it rather than keep spending requests or quota on it.
+ */
 function maybeOrphan(job) {
 	if (job.done || job.tabs.size > 0 || job.orphanTimer) return;
 	job.orphanTimer = setTimeout(() => {
@@ -417,7 +459,13 @@ function maybeOrphan(job) {
 	}, timing.orphanGraceMs);
 }
 
-// ---- Progressive updates ----------------------------------------------------------------------
+// ---- Progressive updates ----
+// Sending fuller snapshots to the tab while a scan is still running.
+
+/**
+ * Plans the next push to the tabs: only one waits at a time, and pushes are spaced further apart the more entries
+ * there are (3 s plus 5 ms per entry, at most 20 s). The final push goes out at once.
+ */
 function schedulePush(job, final = false) {
 	if (!job.firstResponseSent || job.tabs.size === 0) return;
 	if (job.pushTimer) return;
@@ -432,6 +480,10 @@ function schedulePush(job, final = false) {
 	}, wait);
 }
 
+/**
+ * Sends the current snapshot to every watching tab as timeCommentsUpdate and drops tabs that cannot be reached. A
+ * push requested while one is still being sent runs again afterwards.
+ */
 async function pushUpdate(job) {
 	if (job.pushing) {
 		job.dirty = true;
@@ -463,8 +515,11 @@ async function pushUpdate(job) {
 	}
 }
 
-// Backup only: an extension API call from inside the background. The reliable keep-alive is the
-// page's own message (see the keepAlive handler above); this guess is not verified in Firefox.
+/**
+ * Backup only: an extension API call from inside the background, repeated while a scan runs. The reliable keep-alive
+ * is the page's own message (see the keepAlive handler above); this guess is not verified in Firefox. Returns a
+ * function that stops it.
+ */
 function keepAlive() {
 	const timer = setInterval(() => {
 		browser.runtime.getPlatformInfo().catch(() => {});
@@ -472,6 +527,7 @@ function keepAlive() {
 	return () => clearInterval(timer);
 }
 
+/** Records how the scan went in storage.local (lastFetchStatus), for the "Last scan" line on the options page. */
 function writeStatus(job) {
 	const status = {
 		videoId: job.videoId,
@@ -506,7 +562,10 @@ function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ---- From comments to the entries the page uses ----------------------------------------------
+// ---- From comments to the entries the page uses ----
+// Turns a scanned comment into one entry per timestamp, and trims what the page receives.
+
+/** One entry for every timestamp in a comment, each carrying the comment's author, text, formatting and badges. */
 function commentToEntries(comment) {
 	const entries = [];
 	for (const tsContext of getTimestampContexts(comment.text || "")) {
@@ -533,8 +592,10 @@ function commentToEntries(comment) {
 	return entries;
 }
 
-// What the page gets: everything found so far, minus the comments the user's N+ limits exclude,
-// with display names attached when asked for.
+/**
+ * What the page gets: everything found so far, minus the comments the user's N+ limits exclude, with display names
+ * attached when asked for.
+ */
 async function snapshot(job) {
 	const settings = await browser.storage.sync.get([
 		"authorNameMode",
@@ -542,8 +603,7 @@ async function snapshot(job) {
 		"hideOverlaysMinTimestamps",
 	]);
 
-	// Comments with too many timestamps (chapter lists, "best moments" lists...) are dropped here,
-	// before anything else is done with them.
+	// Drop the comments nobody wants first, so no display names are looked up for them
 	const kept = excludeByTimestampCount(
 		job.entries.map((entry) => ({ ...entry })),
 		validTimestampLimit(settings.hideStampsMinTimestamps),
@@ -561,16 +621,15 @@ async function snapshot(job) {
 	return kept;
 }
 
+/** A usable N+ limit (a whole number of at least 2), otherwise null, which means off. */
 function validTimestampLimit(value) {
 	return Number.isInteger(value) && value >= 2 ? value : null;
 }
 
-// A comment is only known to have N timestamps once its text has been read, so it has to be fetched
-// first. Everything after that is what this saves: no display-name lookups for its author, nothing
-// sent to the page, nothing cached there, nothing for the page to build.
-//
-// There are two limits (progress bar, overlays). A comment is dropped only when NEITHER surface
-// wants it. A surface without a limit wants every comment; the page applies each limit separately.
+/**
+ * Drops comments with too many timestamps (chapter lists and the like), but only when neither the progress bar nor
+ * the overlays want them; a surface with no limit wants everything. The page applies each limit again on its own.
+ */
 function excludeByTimestampCount(timeComments, barLimit, overlayLimit) {
 	if (barLimit === null || overlayLimit === null) return timeComments;
 
@@ -583,6 +642,11 @@ function excludeByTimestampCount(timeComments, barLimit, overlayLimit) {
 	});
 }
 
+// ---- Author display names ----
+// YouTube's comment data only has the @handle; display names are looked up separately, and only when the user asked
+// for them.
+
+/** Adds displayName to the comments, waiting at most DISPLAY_NAME_DEADLINE_MS for the lookups. */
 async function addDisplayNames(timeComments) {
 	const channelIds = [
 		...new Set(timeComments.map((tc) => tc.channelId).filter(Boolean)),
@@ -606,6 +670,10 @@ async function addDisplayNames(timeComments) {
 	}
 }
 
+/**
+ * A cached display name that is still fresh. null means a recent lookup found none; undefined means nothing usable is
+ * cached.
+ */
 function cachedDisplayName(channelId) {
 	const entry = displayNameCache.get(channelId);
 	if (!entry) return undefined;
@@ -613,8 +681,10 @@ function cachedDisplayName(channelId) {
 	return Date.now() - entry.at < ttl ? entry.name : undefined;
 }
 
-// YouTube's comment data only has the @handle. The channel's RSS feed starts with the channel
-// title, which is the display name.
+/**
+ * Looks up a channel's display name, which is the title at the start of its RSS feed. Failures are remembered for a
+ * few minutes so a broken channel is not asked about again straight away.
+ */
 async function getChannelDisplayName(channelId) {
 	const entry = displayNameCache.get(channelId);
 	if (entry && cachedDisplayName(channelId) !== undefined) return entry.name;
@@ -643,6 +713,10 @@ async function getChannelDisplayName(channelId) {
 	return name;
 }
 
+/**
+ * The first title in a channel feed (the channel's name), with any CDATA wrapper removed and entities decoded; null
+ * if there is none.
+ */
 function parseFeedTitle(xml) {
 	const match = /<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/i.exec(xml);
 	if (!match) return null;
@@ -653,6 +727,9 @@ function parseFeedTitle(xml) {
 	return title || null;
 }
 
+/**
+ * Decodes the five named XML entities and numeric ones such as &#38; and &#x26;. Anything unknown is left as it is.
+ */
 function decodeXmlEntities(text) {
 	const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, body) => {
@@ -671,7 +748,7 @@ function decodeXmlEntities(text) {
 	});
 }
 
-// Runs fn over items with at most `limit` in flight; never rejects
+/** Runs fn over the items with at most `limit` running at once. Never rejects: a failing item is skipped. */
 async function mapLimit(items, limit, fn) {
 	let next = 0;
 	const worker = async () => {

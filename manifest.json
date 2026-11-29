@@ -4,7 +4,7 @@
   "description": "Shows comments on the progress bar and video.",
   "author": "winedows",
   "homepage_url": "https://github.com/tenkeyful/youtube-timestamps",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "permissions": [
     "declarativeNetRequestWithHostAccess",
     "storage"
@@ -37,6 +37,7 @@
         "https://www.youtube.com/*"
       ],
       "js": [
+        "content/icons.js",
         "content/content.js"
       ],
       "css": [
