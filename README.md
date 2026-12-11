@@ -24,8 +24,7 @@ TODO: almost done
 - [x] Checks the first `maxResults` comments for timestamps... what if it checks for all comments and only get the first `maxResults` of those comments?
 > Material/Reference: [Youtube Timeline](https://chromewebstore.google.com/detail/jjhifobmdjhlphmilfmemefedpkmhdnb), [TimeComments](https://chromewebstore.google.com/detail/djcmgmddnajefejhjhfhlfljoofplmlo), [CommenTime](https://addons.mozilla.org/addon/commentime), [Highlights for YouTube](https://chromewebstore.google.com/detail/highlights-for-youtube/jahmafmcpgdedfjfknmfkhaiejlfdcfc), [Scrubber: YouTube Comment Timestamps](https://chromewebstore.google.com/detail/scrubber-youtube-comment/jhhcdmdpkdlkdpklaogdbknnciapcfah)
 - [x] Refactor codebase to make development easier (and migrate some of the consts at the top in `content.js` to `content.css`; it's a hot mess 😵‍💫).
-- [ ] Make some UI adjustments in `content.css` and `options.html`.
-- [ ] Add support for YouTube Music?
+- [x] Make some UI adjustments in `content.css` and `options.html`.
 
 ---
 
